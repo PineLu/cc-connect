@@ -10857,6 +10857,22 @@ func (e *Engine) cmdModelsText(p Platform, msg *Message, agent Agent) {
 	e.reply(p, msg.ReplyCtx, sb.String())
 }
 
+// modelOptionLabel is the human-facing label for one model in the /model
+// picker: provider routing when known, then the backend display name, and
+// finally the wire model ID.
+func modelOptionLabel(d ModelDetail) string {
+	if d.ProviderLabel != "" {
+		return d.ProviderLabel + " · " + d.Name
+	}
+	if d.Provider != "" {
+		return d.Provider + " · " + d.Name
+	}
+	if d.DisplayName != "" {
+		return d.DisplayName
+	}
+	return d.Name
+}
+
 // renderModelsCard builds the /models dropdown card and remembers the flattened
 // listing in interactive state so a selection resolves to the exact detail.
 func (e *Engine) renderModelsCard(sessionKey string, agent Agent) *Card {
@@ -10877,19 +10893,24 @@ func (e *Engine) renderModelsCard(sessionKey string, agent Agent) *Card {
 	for _, g := range groups {
 		sb.WriteString(fmt.Sprintf("**%s** (%d)\n", g.title, len(g.details)))
 	}
+	// Backends may publish several models under one display label (CodeBuddy
+	// ships both hy4free and hy4std as "Hy4"), which makes the picker
+	// ambiguous. Count the labels first and disambiguate the collisions with
+	// the wire ID.
+	labelUse := make(map[string]int, len(flat))
+	for _, g := range groups {
+		for _, d := range g.details {
+			labelUse[modelOptionLabel(d)]++
+		}
+	}
 	var currentLine string
 	for _, g := range groups {
 		for _, d := range g.details {
 			n++
 			flat = append(flat, d)
-			label := d.Name
-			if d.DisplayName != "" {
-				label = d.DisplayName
-			}
-			if d.ProviderLabel != "" {
-				label = d.ProviderLabel + " · " + d.Name
-			} else if d.Provider != "" {
-				label = d.Provider + " · " + d.Name
+			label := modelOptionLabel(d)
+			if labelUse[label] > 1 {
+				label += " · " + d.Name
 			}
 			val := fmt.Sprintf("act:/models switch %d", n)
 			opts = append(opts, CardSelectOption{Text: label, Value: val})

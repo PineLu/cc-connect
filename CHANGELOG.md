@@ -27,6 +27,8 @@ Beta since v1.5.0 stable — 16 merged PRs focused on Feishu/Weixin reliability,
 
 ### Fixed
 - **ACP `/stop` session corruption**: `/stop` on ACP sessions now kills the process and cleans up state (matching Claude Code behavior) instead of keeping the broken process alive.
+- **ACP model catalog**: the handshake now waits ~2.5s (`modelCatalogWarmup`) before `session/new|load`, so backends that answer with a placeholder catalog for the first seconds after launch (CodeBuddy) report the account's real models. `/model` no longer hides models such as `hy4free` and switching to them no longer fails with `unknown model ID`. Costs ~1.5s on session creation only.
+- **`/model` picker labels**: backend display names that collide are disambiguated with the raw model ID (e.g. `Hy4 · hy4free` / `Hy4 · hy4std`); previously the picker rendered two indistinguishable entries.
 
 ## Unreleased
 

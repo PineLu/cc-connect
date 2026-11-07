@@ -82,6 +82,10 @@ type acpSession struct {
 	modelMu      sync.RWMutex
 	currentModel string
 	models       []acpModelInfo
+	// startedAt is when the child process was launched. Some ACP servers
+	// (CodeBuddy) only publish their real model catalog a couple of seconds
+	// after startup, so the handshake waits out that window.
+	startedAt time.Time
 
 	commandsMu        sync.RWMutex
 	availableCommands map[string]bool
@@ -93,6 +97,12 @@ type permState struct {
 	RPCID   json.RawMessage
 	Options []permissionOption
 }
+
+// modelCatalogWarmup is how long an ACP child process is given before the
+// first session/new|load. Servers that ship a placeholder model catalog until
+// their remote config lands (CodeBuddy publishes it ~2s in) then return the
+// account's real models instead of the placeholder.
+const modelCatalogWarmup = 2500 * time.Millisecond
 
 // acpSessionConfig bundles the inputs newACPSession needs. It's a
 // struct rather than a long positional argument list because we keep
@@ -125,6 +135,7 @@ func newACPSession(ctx context.Context, cfg acpSessionConfig) (*acpSession, erro
 		toolInputByID: make(map[string]string),
 		acpSessID:     cfg.resumeSessionID,
 		callbacks:     cfg.callbacks,
+		startedAt:     time.Now(),
 	}
 	s.alive.Store(true)
 
@@ -245,6 +256,20 @@ func (s *acpSession) handshake(resumeSessionID string, authMethod string) (err e
 			return fmt.Errorf("acp: authenticate (%s): %w", authMethod, err)
 		}
 		slog.Debug("acp: authenticated", "method_id", authMethod)
+	}
+
+	// Some ACP servers (CodeBuddy) answer session/new and session/load with a
+	// built-in placeholder model catalog for the first couple of seconds after
+	// launch; the account's real models only show up once the backend has
+	// fetched its remote config. Wait that window out so the catalog we cache
+	// is the real one — otherwise /model silently loses models the account has.
+	if wait := modelCatalogWarmup - time.Since(s.startedAt); wait > 0 {
+		slog.Debug("acp: waiting for model catalog warmup", "delay", wait.Round(100*time.Millisecond))
+		select {
+		case <-time.After(wait):
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		}
 	}
 
 	wantResume := resumeSessionID != "" && resumeSessionID != core.ContinueSession
@@ -421,7 +446,8 @@ func (s *acpSession) SessionModelDetails() []core.ModelDetail {
 
 // SwitchSessionModel uses the standard ACP RPC to switch the current session.
 // Validate the ID locally to prevent display labels or fabricated values
-// becoming a different wire model. No process or other session is changed.
+// becoming a different wire model — CodeBuddy silently accepts unknown IDs
+// instead of erroring. No process or other session is changed.
 func (s *acpSession) SwitchSessionModel(modelID string) error {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()

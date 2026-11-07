@@ -59,3 +59,32 @@ ID. The picker renders the human-readable `name` but uses the raw `modelId`
 for `session/set_model`. Failed RPCs do not claim success. Hermes keeps its
 provider-aware extension. Generic ACP exposes `/compact` only when an actual ACP
 `available_commands_update` advertises the native command.
+
+## Model catalog warmup (2026-11-07)
+
+Some ACP servers answer `session/new|load` with a built-in placeholder catalog
+for the first seconds after launch and only expose the account's real models
+once their remote config has been fetched. CodeBuddy 2.158 is one of them:
+measured on demand, a `session/new` issued 1s after the child starts returns
+`hy4-preview`/`glm-5.1`/`kimi-k3-2` style entries, while the same call at 2s
+returns the account catalog (`hy4free`, `hy4std`, …).
+
+Because cc-connect used to send `session/new` immediately after `initialize`
+(only tens of milliseconds in), it always cached the placeholder list. The
+symptoms were that `/model` silently omitted models the account has, and
+`/model <id>` rejected them with `unknown model ID` from the local catalog
+check, even though the backend accepts the ID.
+
+The handshake therefore waits until the child process is at least
+`modelCatalogWarmup` (2.5s) old before issuing `session/new|load`. `initialize`
+already consumes ~1s, so session creation is ~1.5s slower; nothing else changes,
+and no extra ACP session is created.
+
+`/model <id>` still validates against the cached catalog. That is deliberate:
+CodeBuddy silently accepts unknown `modelId` values (it returns no error for a
+fabricated ID), so pass-through alone would swallow typos.
+
+Picker labels are derived from the backend display name and disambiguated with
+the raw model ID when two models share a name — CodeBuddy ships both `hy4free`
+and `hy4std` as `Hy4`, rendered as `Hy4 · hy4free` and `Hy4 · hy4std`.
+
