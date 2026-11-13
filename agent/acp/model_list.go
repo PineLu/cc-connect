@@ -57,5 +57,8 @@ func (a *Agent) reportModelDetails(block acpModelBlock) {
 	}
 	if block.CurrentModelID != "" {
 		a.modelsCurrent = block.CurrentModelID
+		for i := range a.modelDetailsCache {
+			a.modelDetailsCache[i].Current = a.modelDetailsCache[i].Name == block.CurrentModelID
+		}
 	}
 }

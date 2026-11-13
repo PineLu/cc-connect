@@ -171,6 +171,9 @@ func TestGenericACPExplicitEmptyModelListRevokesChoices(t *testing.T) {
 	if got := a.ListModelsDetail(s.ctx); len(got) != 0 {
 		t.Fatalf("agent retained withdrawn models: %+v", got)
 	}
+	if got := a.AvailableModels(s.ctx); len(got) != 0 {
+		t.Fatalf("agent retained withdrawn model options: %+v", got)
+	}
 }
 
 func TestGenericACPModelCurrentNotification(t *testing.T) {
@@ -179,6 +182,22 @@ func TestGenericACPModelCurrentNotification(t *testing.T) {
 	s.maybeAbsorbModelUpdate([]byte(`{"update":{"sessionUpdate":"current_model_update","currentModelId":"dfmodel"}}`))
 	if s.GetModel() != "DeepSeek-Flash" {
 		t.Fatalf("notification current model=%q", s.GetModel())
+	}
+}
+
+func TestGenericACPCurrentModelUpdateRefreshesPickerSelection(t *testing.T) {
+	a := &Agent{modelExtension: "generic"}
+	s, _, _ := newTestSession(t, a)
+	s.absorbModel(&acpModelBlock{CurrentModelID: "auto", AvailableModels: []acpModelInfo{
+		{ID: "auto", Name: "Auto (default)"}, {ID: "dfmodel", Name: "DeepSeek-Flash"},
+	}})
+	s.maybeAbsorbModelUpdate([]byte(`{"update":{"sessionUpdate":"current_model_update","currentModelId":"dfmodel"}}`))
+	details := a.ListModelsDetail(s.ctx)
+	if len(details) != 2 || details[0].Current || !details[1].Current {
+		t.Fatalf("agent picker still marks old model after update: %+v", details)
+	}
+	if options := a.AvailableModels(s.ctx); len(options) != 2 {
+		t.Fatalf("current-only update erased model options: %+v", options)
 	}
 }
 
@@ -276,5 +295,65 @@ func TestACPConfigOptionsNonStringValuesDoNotBlockSessionNew(t *testing.T) {
 	s.absorbConfigOptions(result.ConfigOptions)
 	if got := s.SessionModelDetails(); len(got) != 1 || got[0].Name != "model-a" || !got[0].Current {
 		t.Fatalf("model selector lost after mixed options: %+v", got)
+	}
+}
+
+func TestACPConfigOptionCurrentOnlyUpdatePreservesCatalog(t *testing.T) {
+	a := &Agent{modelExtension: "generic"}
+	s, _, _ := newTestSession(t, a)
+	var initial acpConfigOption
+	if err := json.Unmarshal([]byte(`{"id":"model","currentValue":"auto","options":[{"value":"auto","name":"Auto (default)"},{"value":"dfmodel","name":"DeepSeek-Flash"}]}`), &initial); err != nil {
+		t.Fatal(err)
+	}
+	s.absorbConfigOptions([]acpConfigOption{initial})
+	s.maybeAbsorbConfigOptionUpdate([]byte(`{"update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"model","currentValue":"dfmodel"}]}}`))
+	if got := s.GetModel(); got != "DeepSeek-Flash" {
+		t.Fatalf("session model = %q", got)
+	}
+	if choices := s.SessionModelDetails(); len(choices) != 2 || choices[0].Current || !choices[1].Current {
+		t.Fatalf("session picker = %+v", choices)
+	}
+	if choices := a.ListModelsDetail(s.ctx); len(choices) != 2 || choices[0].Current || !choices[1].Current {
+		t.Fatalf("agent picker = %+v", choices)
+	}
+	if choices := a.AvailableModels(s.ctx); len(choices) != 2 {
+		t.Fatalf("model catalog was lost: %+v", choices)
+	}
+}
+
+func TestHandshake_NewUsesQoderAdvertisedCLIDefault(t *testing.T) {
+	a := &Agent{modelExtension: "generic"}
+	s, wResp, rReq := newTestSession(t, a)
+	go func() {
+		sc := bufio.NewScanner(rReq)
+		for sc.Scan() {
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if json.Unmarshal(sc.Bytes(), &req) != nil {
+				continue
+			}
+			switch req.Method {
+			case "initialize":
+				_, _ = fmt.Fprintf(wResp, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}`+"\n", req.ID)
+			case "session/new":
+				_, _ = fmt.Fprintf(wResp, `{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"qoder-new","models":{"currentModelId":"dfmodel","availableModels":[{"modelId":"auto","name":"Auto (default)"},{"modelId":"dfmodel","name":"DeepSeek-Flash"}]},"configOptions":[{"id":"model","currentValue":"dfmodel","options":[{"value":"auto","name":"Auto (default)"},{"value":"dfmodel","name":"DeepSeek-Flash"}]}]}}`+"\n", req.ID)
+			}
+		}
+	}()
+	if err := s.handshake("", ""); err != nil {
+		t.Fatal(err)
+	}
+	a.reportActiveSession(s)
+	if got := s.GetModel(); got != "DeepSeek-Flash" {
+		t.Fatalf("new session model = %q, want CLI-advertised DeepSeek-Flash", got)
+	}
+	if got := a.GetModel(); got != "dfmodel" {
+		t.Fatalf("agent model = %q, want dfmodel", got)
+	}
+	models := s.SessionModelDetails()
+	if len(models) != 2 || models[0].Current || !models[1].Current {
+		t.Fatalf("incorrect selected model in catalog: %+v", models)
 	}
 }

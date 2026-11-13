@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
 // mockHandshakeServer replies to the JSON-RPC methods the acp handshake emits.
@@ -112,6 +114,59 @@ func TestHandshake_ResumeLoadEchoesSessionID_UsesEchoedID(t *testing.T) {
 	}
 	if containsMethod(methods, "session/new") {
 		t.Fatalf("session/new must not be called, methods=%v", methods)
+	}
+}
+
+func TestHandshake_ResumeLoadSynchronizesAdvertisedModel(t *testing.T) {
+	a := &Agent{modelExtension: "generic"}
+	s, wResp, rReq := newTestSession(t, a)
+	var mu sync.Mutex
+	var methods []string
+	go mockHandshakeServer(t, rReq, wResp, &mu, &methods,
+		`{"models":{"currentModelId":"dfmodel","availableModels":[{"modelId":"auto","name":"Auto (default)"},{"modelId":"dfmodel","name":"DeepSeek-Flash"}]}}`, false)
+
+	if err := s.handshake("existing-qoder-session", ""); err != nil {
+		t.Fatal(err)
+	}
+	a.reportActiveSession(s)
+	if got := s.GetModel(); got != "DeepSeek-Flash" {
+		t.Fatalf("session model = %q, want DeepSeek-Flash", got)
+	}
+	if got := a.GetModel(); got != "dfmodel" {
+		t.Fatalf("agent model = %q, want resumed wire model", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !containsMethod(methods, "session/load") || containsMethod(methods, "session/new") {
+		t.Fatalf("unexpected handshake methods: %v", methods)
+	}
+}
+
+func TestHandshake_ResumeLoadWithoutModelDoesNotInferAuto(t *testing.T) {
+	a := &Agent{modelExtension: "generic"}
+	a.reportModels("auto", []core.ModelOption{
+		{Name: "auto", Alias: "Auto (default)"},
+		{Name: "dfmodel", Alias: "DeepSeek-Flash"},
+	})
+	s, wResp, rReq := newTestSession(t, a)
+	var mu sync.Mutex
+	var methods []string
+	go mockHandshakeServer(t, rReq, wResp, &mu, &methods, `{}`, false)
+
+	if err := s.handshake("restored-without-model-info", ""); err != nil {
+		t.Fatal(err)
+	}
+	a.reportActiveSession(s)
+	if got := s.GetModel(); got != "" {
+		t.Fatalf("unknown resumed session model = %q", got)
+	}
+	if got := a.GetModel(); got != "" {
+		t.Fatalf("fallback model = %q; model was not reported by resumed session", got)
+	}
+	for _, detail := range a.ListModelsDetail(s.ctx) {
+		if detail.Current {
+			t.Fatal("resumed session inherited stale model selection")
+		}
 	}
 }
 

@@ -494,7 +494,7 @@ func (a *Agent) reportListSupported(supported bool) {
 
 func (a *Agent) reportModels(current string, models []core.ModelOption) {
 	a.modelsMu.Lock()
-	if len(models) > 0 {
+	if models != nil {
 		a.modelsCache = append([]core.ModelOption(nil), models...)
 	}
 	// A server-reported current value (e.g. restored by session/load after
@@ -507,6 +507,23 @@ func (a *Agent) reportModels(current string, models []core.ModelOption) {
 
 func (a *Agent) reportActiveSession(s *acpSession) {
 	a.activeSession.Store(s)
+	if s == nil {
+		return
+	}
+	// A resumed session may omit its models block. In that case the last
+	// session's model is not evidence of this session's current selection.
+	s.modelMu.RLock()
+	current := s.currentModel
+	s.modelMu.RUnlock()
+	a.modelsMu.Lock()
+	if a.modelOverride == "" {
+		a.currentModel = current
+		a.modelsCurrent = current
+		for i := range a.modelDetailsCache {
+			a.modelDetailsCache[i].Current = current != "" && a.modelDetailsCache[i].Name == current
+		}
+	}
+	a.modelsMu.Unlock()
 }
 
 // -- ModelSwitcher --
@@ -514,13 +531,9 @@ func (a *Agent) reportActiveSession(s *acpSession) {
 func (a *Agent) GetModel() string {
 	a.modelsMu.RLock()
 	defer a.modelsMu.RUnlock()
-	if a.currentModel != "" {
-		return a.currentModel
-	}
-	if len(a.modelsCache) > 0 {
-		return a.modelsCache[0].Name
-	}
-	return ""
+	// The first advertised model is a catalog entry, not a selected model.
+	// QoderCN puts Auto first even when its CLI default is DeepSeek-Flash.
+	return a.currentModel
 }
 
 func (a *Agent) SetModel(model string) {

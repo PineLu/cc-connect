@@ -67,3 +67,37 @@ func TestAgent_ModelOverrideSurvivesServerReport(t *testing.T) {
 		t.Fatalf("AvailableModels = %+v, want 2 server models", got)
 	}
 }
+
+// A catalog is not a current-model announcement. QoderCN lists Auto first,
+// even when its CLI default is a different model.
+func TestAgent_UnknownCurrentModelDoesNotSelectFirstCatalogEntry(t *testing.T) {
+	a := &Agent{modelExtension: "generic"}
+	a.reportModels("", []core.ModelOption{
+		{Name: "auto", Alias: "Auto (default)"},
+		{Name: "dfmodel", Alias: "DeepSeek-Flash"},
+	})
+	if got := a.GetModel(); got != "" {
+		t.Fatalf("unknown current model displayed as %q; catalog order is not selection", got)
+	}
+	if got := a.AvailableModels(context.Background()); len(got) != 2 {
+		t.Fatalf("model catalog lost: %+v", got)
+	}
+}
+
+func TestAgent_ResumedSessionWithoutModelClearsStaleDisplay(t *testing.T) {
+	a := &Agent{modelExtension: "generic"}
+	a.reportModels("auto", []core.ModelOption{
+		{Name: "auto", Alias: "Auto (default)"},
+		{Name: "dfmodel", Alias: "DeepSeek-Flash"},
+	})
+	s, _, _ := newTestSession(t, a)
+	// Session/load may omit the optional models block. The model from a
+	// previous session is not evidence of this session's selection.
+	a.reportActiveSession(s)
+	if got := a.GetModel(); got != "" {
+		t.Fatalf("unknown resumed model displayed stale %q", got)
+	}
+	if got := a.AvailableModels(context.Background()); len(got) != 2 {
+		t.Fatalf("model catalog lost: %+v", got)
+	}
+}

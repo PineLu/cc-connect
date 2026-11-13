@@ -435,6 +435,16 @@ func (s *acpSession) absorbModel(block *acpModelBlock) {
 		s.models = append([]acpModelInfo{}, block.AvailableModels...)
 	}
 	s.modelMu.Unlock()
+	if s.callbacks != nil {
+		var models []core.ModelOption
+		if block.AvailableModels != nil {
+			models = make([]core.ModelOption, 0, len(block.AvailableModels))
+			for _, m := range block.AvailableModels {
+				models = append(models, core.ModelOption{Name: m.ID, Alias: m.Name, Desc: m.Description})
+			}
+		}
+		s.callbacks.reportModels(block.CurrentModelID, models)
+	}
 	if r, ok := s.callbacks.(interface{ reportModelDetails(acpModelBlock) }); ok {
 		r.reportModelDetails(*block)
 	}
@@ -496,8 +506,12 @@ func (s *acpSession) absorbConfigOptions(options []acpConfigOption) {
 			continue
 		}
 		currentModel := acpConfigString(opt.CurrentValue)
-		models := make([]core.ModelOption, 0, len(opt.Options))
-		details := make([]acpModelInfo, 0, len(opt.Options))
+		var models []core.ModelOption
+		var details []acpModelInfo
+		if opt.Options != nil {
+			models = make([]core.ModelOption, 0, len(opt.Options))
+			details = make([]acpModelInfo, 0, len(opt.Options))
+		}
 		for _, o := range opt.Options {
 			value := acpConfigString(o.Value)
 			if strings.TrimSpace(value) == "" {
@@ -532,7 +546,7 @@ func (s *acpSession) absorbConfigOptions(options []acpConfigOption) {
 		s.modelMu.Unlock()
 		if s.callbacks != nil {
 			s.callbacks.reportModels(currentModel, models)
-			if r, ok := s.callbacks.(interface{ reportModelDetails(acpModelBlock) }); ok && opt.Options != nil {
+			if r, ok := s.callbacks.(interface{ reportModelDetails(acpModelBlock) }); ok {
 				r.reportModelDetails(acpModelBlock{
 					CurrentModelID:  currentModel,
 					AvailableModels: details,
