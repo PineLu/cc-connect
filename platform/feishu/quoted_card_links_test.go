@@ -115,3 +115,26 @@ func TestQuotedInteractiveCardEscapesLabelAndPreservesURL(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractInteractiveCardTextCard2HeaderAndBody(t *testing.T) {
+	tests := []struct {
+		name string
+		card string
+	}{
+		{
+			name: "property header and body",
+			card: `{"schema":"2.0","header":{"title":{"tag":"plain_text","property":{"content":"报警通知"}}},"body":{"property":{"elements":[{"tag":"markdown","property":{"content":"异常详情"}}]}}}`,
+		},
+		{
+			name: "flat header and body",
+			card: `{"schema":"2.0","header":{"title":{"content":"报警通知"}},"body":{"elements":[{"tag":"markdown","content":"异常详情"}]}}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got, want := extractInteractiveCardText(tt.card), "报警通知\n异常详情"; got != want {
+				t.Fatalf("card text = %q, want %q", got, want)
+			}
+		})
+	}
+}

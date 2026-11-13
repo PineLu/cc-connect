@@ -3499,26 +3499,25 @@ func extractInteractiveCardText(content string) string {
 		}
 	}
 
-	// Legacy cards use a top-level header/title and elements array.
-	if len(parts) == 0 {
-		if raw, ok := card["header"]; ok {
-			var header struct {
-				Title struct {
-					Content string `json:"content"`
-				} `json:"title"`
-			}
-			if json.Unmarshal(raw, &header) == nil && header.Title.Content != "" {
-				parts = append(parts, header.Title.Content)
-			}
+	// Card 2.0 has a header separate from body; do not discard it just
+	// because the body already contains text. Legacy cards may also carry
+	// their title in a top-level field.
+	hasBodyText := len(parts) > 0
+	var title string
+	if raw, ok := card["header"]; ok {
+		var header struct {
+			Title json.RawMessage `json:"title"`
 		}
-		if len(parts) == 0 {
-			if raw, ok := card["title"]; ok {
-				var title string
-				if json.Unmarshal(raw, &title) == nil && title != "" {
-					parts = append(parts, title)
-				}
-			}
+		if json.Unmarshal(raw, &header) == nil {
+			title = cardTextContent(header.Title)
 		}
+	}
+	if title == "" {
+		if raw, ok := card["title"]; ok {
+			title = cardTextContent(raw)
+		}
+	}
+	if !hasBodyText {
 		var elements []json.RawMessage
 		if raw, ok := card["elements"]; ok {
 			var nested [][]json.RawMessage
@@ -3531,6 +3530,9 @@ func extractInteractiveCardText(content string) string {
 			}
 		}
 		extractCardElements(elements, &parts)
+	}
+	if title != "" {
+		parts = append([]string{title}, parts...)
 	}
 
 	// The schema parser preserves Card 2.0 structure (tables, code blocks),
