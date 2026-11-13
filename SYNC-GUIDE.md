@@ -3,6 +3,14 @@
 > 本文档记录了如何从上游仓库同步更新到 fork 仓库，如何合并到本地开发分支，
 > 以及当前开发分支的功能说明和运行方式。
 
+> **2026-11-13 当前同步提示**：下文的 `sync-upstream-0913`、`sync-upstream-0827` 是历史验证记录，
+> 不是今天的同步起点。本轮以 `refactor/acp-provider-extension-1022@b8c38dcd` 为维护基线，
+> 在隔离分支 `sync-upstream-1113` 合并 `upstream/main@bedd04db`。
+> 合并必须保留通用 ACP + Hermes 扩展、CodeBuddy 模型目录预热、飞书 Thread/ACK、
+> 长回复安全分片与 `quiet` 模式分隔符去重。原维护分支和运行中二进制不变；
+> 只有测试、审查和真实飞书验收完成后才决定是否提升维护基线。见本文件末尾的
+> 「2026-11-13 同步记录」。
+
 ---
 
 ## 目录
@@ -427,3 +435,27 @@ go test ./platform/feishu/... -count=1
 go build ./...
 go vet ./...
 ```
+
+
+---
+
+## 8. 2026-11-13 同步记录
+
+- **来源基线**：`refactor/acp-provider-extension-1022@b8c38dcd`，含本地 ACP 泛化、
+  CodeBuddy 握手模型预热以及 `b48f01dc` quiet 过滤补丁。
+- **目标上游**：`upstream/main@bedd04db`（2026-11-13），采用隔离分支
+  `sync-upstream-1113`，不直接修改正在运行的维护分支。
+- **冲突**：12 个文件（ACP、Claude Code、Codex、Core、飞书及 CHANGELOG），
+  对接标准 `configOptions`、后台事件、会话恢复、Card 2.0 等能力，
+  同时保留本地旧式 `session/set_model`、Thread/ACK 和长文本功能。
+- **集成修复**：ACP 无默认 /compact，按 session 广告发现命令；
+  模型切换依能力选用 `session/set_model` 或 `session/set_config_option`；
+  仅实际握手期间过滤 replay 通知；飞书卡片同时解析结构化正文及旧式 URL，
+  `group_only` 无明确私聊白名单时拒绝私聊，同名用户 @ 不可被二次过滤。
+- **门禁**：`go test ./agent/acp`、`go test ./core`、
+  `go test ./platform/feishu`、`go test ./core -run '^TestCUJ_'`、
+  `go build ./...`、`go vet ./...` 已分别通过；全仓库串行回归 `go test ./... -p 1 -count=1 -timeout=210s`、
+  `git diff --cached --check` 已通过。Cron 的一次并行运行超时未能在独立及
+  Core 全包回归中复现，后续仍应关注。
+- **发布边界**：本轮不修改生产配置、不替换二进制、不重启 launchd，
+  不推送 Fork，不自动提升稳定维护基线。真实飞书端到端验收需要另行安排。

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/chenhg5/cc-connect/agent/kimi"
 	"github.com/chenhg5/cc-connect/core"
 )
 
@@ -66,10 +67,21 @@ type Agent struct {
 	modesCache   []core.PermissionModeInfo
 	modesCurrent string
 
-	// Generic ACP model directory is cached after a real session/new|load.
-	modelsMu      sync.RWMutex
-	modelsCache   []core.ModelDetail
-	modelsCurrent string
+	// modelsMu guards both the structured ACP model picker and the
+	// protocol-native configOptions model switcher.
+	modelsMu          sync.RWMutex
+	modelDetailsCache []core.ModelDetail
+	modelsCurrent     string
+	modelsCache       []core.ModelOption
+	currentModel      string
+	// modelOverride is set only by SetModel (a user-initiated /model
+	// switch). It must survive session restarts: the engine closes the
+	// session on switch, and the next handshake's session/load would
+	// otherwise report the model persisted at creation time and silently
+	// revert the user's choice.
+	modelOverride string
+
+	activeSession atomic.Pointer[acpSession]
 
 	mu sync.RWMutex
 }
@@ -81,6 +93,8 @@ type Agent struct {
 type sessionCallbacks interface {
 	reportModes(block acpModesBlock)
 	reportListSupported(supported bool)
+	reportModels(current string, models []core.ModelOption)
+	reportActiveSession(s *acpSession)
 }
 
 // Ensure *Agent satisfies sessionCallbacks at compile time.
@@ -292,6 +306,10 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extra = append(extra, a.sessionEnv...)
 	a.mu.RUnlock()
 
+	a.modelsMu.RLock()
+	pendingModel := a.modelOverride
+	a.modelsMu.RUnlock()
+
 	return newACPSession(ctx, acpSessionConfig{
 		command:         command,
 		args:            allArgs,
@@ -300,40 +318,50 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		resumeSessionID: sessionID,
 		authMethod:      authMethod,
 		initialMode:     pendingMode,
+		initialModel:    pendingModel,
 		callbacks:       a,
 	})
 }
 
 func (a *Agent) Stop() error { return nil }
 
+// -- HistoryProvider --
+
+// GetSessionHistory reads local transcripts for ACP backends that persist
+// their sessions on disk (currently Kimi Code CLI). Other ACP backends return
+// the normal session-not-found lookup error.
+func (a *Agent) GetSessionHistory(_ context.Context, sessionID string, limit int) ([]core.HistoryEntry, error) {
+	a.mu.RLock()
+	extra := append([]string(nil), a.extraEnv...)
+	extra = append(extra, a.sessionEnv...)
+	a.mu.RUnlock()
+	return kimi.ReadSessionHistory(sessionID, limit, extra...)
+}
+
+var _ core.HistoryProvider = (*Agent)(nil)
+
 // -- ContextCompressor --
-//
-// ACP servers vary in whether they accept a context-compression slash
-// command over a plain session/prompt, and in what it is called, so the
-// command is supplied via the agent option "compress_command" (e.g.
-// "/compress" for Hermes). Returning "" makes the engine report that
-// compression is unsupported, preserving the default behaviour for ACP
-// servers without such a command.
 
 var _ core.ContextCompressor = (*Agent)(nil)
 
-// CompressCommand returns the configured native compression command.
+// CompressCommand returns only an explicitly configured native command.
+// ACP has no universally supported slash command; a generic session may
+// instead advertise /compact via available_commands_update.
 func (a *Agent) CompressCommand() string {
 	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.compressCommand
+	command := a.compressCommand
+	a.mu.RUnlock()
+	// No universal ACP compression command exists. Only advertise the
+	// configured native command; generic backends can expose /compact
+	// through available_commands_update on the live session instead.
+	return command
 }
 
 // -- ModelCommand --
-//
-// ACP servers differ in how (or whether) they switch the running session's
-// model, so the command is supplied via the agent option "model_command"
-// (e.g. "/model" for Hermes). Returning "" leaves /model on cc-connect's
-// structured ModelSwitcher / "not supported" path.
-
-var _ core.ModelCommand = (*Agent)(nil)
 
 // ModelCommand returns the configured native runtime model-switch command.
+var _ core.ModelCommand = (*Agent)(nil)
+
 func (a *Agent) ModelCommand() string {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
@@ -463,3 +491,62 @@ func (a *Agent) reportListSupported(supported bool) {
 		a.listUnsupported.Store(false)
 	}
 }
+
+func (a *Agent) reportModels(current string, models []core.ModelOption) {
+	a.modelsMu.Lock()
+	if len(models) > 0 {
+		a.modelsCache = append([]core.ModelOption(nil), models...)
+	}
+	// A server-reported current value (e.g. restored by session/load after
+	// a restart) must not clobber an explicit /model override.
+	if current != "" && a.modelOverride == "" {
+		a.currentModel = current
+	}
+	a.modelsMu.Unlock()
+}
+
+func (a *Agent) reportActiveSession(s *acpSession) {
+	a.activeSession.Store(s)
+}
+
+// -- ModelSwitcher --
+
+func (a *Agent) GetModel() string {
+	a.modelsMu.RLock()
+	defer a.modelsMu.RUnlock()
+	if a.currentModel != "" {
+		return a.currentModel
+	}
+	if len(a.modelsCache) > 0 {
+		return a.modelsCache[0].Name
+	}
+	return ""
+}
+
+func (a *Agent) SetModel(model string) {
+	a.modelsMu.Lock()
+	a.currentModel = model
+	a.modelOverride = model
+	a.modelsMu.Unlock()
+
+	if sess := a.activeSession.Load(); sess != nil {
+		sess.SetLiveModel(model)
+	}
+}
+
+func (a *Agent) AvailableModels(_ context.Context) []core.ModelOption {
+	a.modelsMu.RLock()
+	if len(a.modelsCache) > 0 {
+		cached := make([]core.ModelOption, len(a.modelsCache))
+		copy(cached, a.modelsCache)
+		a.modelsMu.RUnlock()
+		return cached
+	}
+	a.modelsMu.RUnlock()
+
+	// Before the first handshake there is nothing server-reported yet;
+	// return nil so callers fall back to their own defaults.
+	return nil
+}
+
+var _ core.ModelSwitcher = (*Agent)(nil)

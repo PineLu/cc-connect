@@ -1,5 +1,22 @@
 # HANDOFF — cc-connect
 
+## 2026-11-13：当前上游同步（优先阅读）
+
+- **分支**：`sync-upstream-1113`，基于本地稳定定制分支
+  `refactor/acp-provider-extension-1022@b8c38dcd`，合并
+  `upstream/main@bedd04db`；下方 2026-09-30 起的叙述是历史记录。
+- **代码整合**：12 个冲突文件已完成合并；保留 ACP 泛化、Hermes、
+  CodeBuddy 模型预热、quiet 分隔符去重与飞书 ACK/Thread。
+- **测试门禁**：ACP、Core、飞书全包，CUJ，Go build/vet 分别通过。
+  全仓库串行 `go test ./... -p 1 -count=1 -timeout=210s`、
+  `go build ./...` 和 `go vet ./...` 均已通过；真实飞书 E2E 仍未验证。
+- **已知注意**：Core Cron 并行回归曾出现一次 10 分钟停滞，随后单项与
+  Core 全包重跑通过；继续保留观察记录。
+- **部署**：未构建用于部署的 arm64 二进制，未重启或改动运行中服务；
+  未推送远端，也未将同步分支提升为稳定基线。
+- **详细同步策略与冲突记录**：见 `SYNC-GUIDE.md` §8。
+
+
 更新时间：2026-09-30。仓库：origin=kleinlsl/cc-connect（fork，已迁往 PineLu/cc-connect，push 有重定向提醒但可用），upstream=chenhg5/cc-connect（主仓库）。
 
 ## 2026-09-30 本地魔改：飞书长 Markdown 最终回复安全分片

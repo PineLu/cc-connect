@@ -184,3 +184,69 @@ func TestGenericACPModelCurrentNotification(t *testing.T) {
 
 var _ core.LiveSessionModelSwitcher = (*acpSession)(nil)
 var _ core.SessionModelSwitchAgent = (*Agent)(nil)
+
+// Modern ACP configOptions-only servers must be usable through the same
+// session-scoped /model picker as legacy models + session/set_model backends.
+func TestACPConfigOptionsModelPickerAndSwitchProtocol(t *testing.T) {
+	a := &Agent{modelExtension: "generic"}
+	s, wResp, rReq := newTestSession(t, a)
+	var option acpConfigOption
+	if err := json.Unmarshal([]byte(`{
+        "id":"model",
+        "currentValue":"config-a",
+        "options":[
+            {"value":"config-a","name":"Alpha","description":"fast"},
+            {"value":"config-b","name":"Beta","description":"deep"}
+        ]
+    }`), &option); err != nil {
+		t.Fatal(err)
+	}
+	s.absorbConfigOptions([]acpConfigOption{option})
+	details := s.SessionModelDetails()
+	if len(details) != 2 || details[0].Name != "config-a" ||
+		details[0].DisplayName != "Alpha" || !details[0].Current {
+		t.Fatalf("session catalog = %+v", details)
+	}
+	if agentModels := a.ListModelsDetail(s.ctx); len(agentModels) != 2 ||
+		agentModels[1].Name != "config-b" {
+		t.Fatalf("agent catalog = %+v", agentModels)
+	}
+	if err := s.SwitchSessionModel("Beta"); err == nil {
+		t.Fatal("display label must not be sent as an ACP wire model ID")
+	}
+
+	gotRequest := make(chan string, 1)
+	go func() {
+		scan := bufio.NewScanner(rReq)
+		if !scan.Scan() {
+			return
+		}
+		var env struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				SessionID string `json:"sessionId"`
+				ConfigID  string `json:"configId"`
+				Value     string `json:"value"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(scan.Bytes(), &env) != nil {
+			return
+		}
+		gotRequest <- env.Method + "|" + env.Params.SessionID + "|" + env.Params.ConfigID + "|" + env.Params.Value
+		_, _ = fmt.Fprintf(wResp, `{"jsonrpc":"2.0","id":%s,"result":{}}`+"\n", env.ID)
+	}()
+	if err := s.SwitchSessionModel("config-b"); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-gotRequest; got != "session/set_config_option|test-session-id|model|config-b" {
+		t.Fatalf("unexpected model switch RPC: %q", got)
+	}
+	if got := s.GetModel(); got != "Beta" {
+		t.Fatalf("active model label = %q, want Beta", got)
+	}
+	details = s.SessionModelDetails()
+	if !details[1].Current || details[0].Current {
+		t.Fatalf("model switch did not update current session: %+v", details)
+	}
+}

@@ -19,8 +19,21 @@ Beta since v1.5.0 stable — 16 merged PRs focused on Feishu/Weixin reliability,
 
 ## Unreleased
 
+### Fork sync (2026-11-13)
+- **Upstream merge candidate**: integrated official `main@bedd04db` into
+  `sync-upstream-1113` without changing deployed binaries or the previous
+  maintenance branch. Includes Feishu streaming-card improvements, ACP
+  configOptions/resume/background events, and platform stability updates.
+- **Compatibility fixes**: preserved session-scoped ACP model switching for both
+  legacy `session/set_model` and configOptions `session/set_config_option`;
+  never assume generic `/compact`; suppress only real handshake replay;
+  preserve legacy Feishu card URLs while accepting Card 2.0, enforce
+  `group_only` private-chat whitelist, and retain distinct @mentions even when
+  user and bot display names match. Full details in `SYNC-GUIDE.md` §8.
+
 ### Added
 - **`footer_template`**: new per-project config option for customizing the CCD-style reply footer format using Go `text/template` syntax. Available placeholders: {{.Model}}, {{.Effort}}, {{.Out}}, {{.In}}, {{.CW}}, {{.CR}}, {{.Ctx}}, {{.Elapsed}}, {{.Workdir}}. Falls back to default format on parse error.
+- **Feishu/Lark**: configurable Card 2.0 typewriter interval, step and strategy; omitted options retain Feishu defaults (#1956).
 - **`agent_session_idle_timeout_mins`**: new per-project config option that closes an idle live agent process after a clean turn while preserving the cc-connect session and saved agent session ID. The next message starts a new agent process and resumes the same conversation. Set to `0` or leave unset to disable (#1338).
 - **Reasonix agent**: new agent adapter for Reasonix multi-model coding agent, bridging via HTTP serve API (POST /submit, SSE /events, POST /approve). Supports default/yolo/plan permission modes, SSE auto-reconnect with backoff, and thinking accumulator. (#1281)
 - **cloud_web platform**: 新增 self-hosted IM Gateway 作为 first-class platform 接入 (CWIP v1 协议,支持 websocket / long_poll / gateway 3 种 transport,完整 inbound/outbound + capability negotiation + graceful degradation)。 详见 docs/cloud-web.md + #1282。
@@ -29,6 +42,9 @@ Beta since v1.5.0 stable — 16 merged PRs focused on Feishu/Weixin reliability,
 - **ACP `/stop` session corruption**: `/stop` on ACP sessions now kills the process and cleans up state (matching Claude Code behavior) instead of keeping the broken process alive.
 - **ACP model catalog**: the handshake now waits ~2.5s (`modelCatalogWarmup`) before `session/new|load`, so backends that answer with a placeholder catalog for the first seconds after launch (CodeBuddy) report the account's real models. `/model` no longer hides models such as `hy4free` and switching to them no longer fails with `unknown model ID`. Costs ~1.5s on session creation only.
 - **`/model` picker labels**: backend display names that collide are disambiguated with the raw model ID (e.g. `Hy4 · hy4free` / `Hy4 · hy4std`); previously the picker rendered two indistinguishable entries.
+- **Feishu**: a hung display-name lookup no longer holds an inbound message (in one case for 16 minutes, after which a stale `/new` ran): user/chat name lookups time out after 5s and fall back to the ID, the no-name answer for p2p chats is cached, card actions (`perm:`/`askq:`/`cmd:`) resolve names outside the callback, and failed lookup requests log at Warn (#2017, #2018).
+- **Pi**: Merge custom providers with the built-in model catalog, resolve ambiguous aliases using the default provider, and filter duplicate or empty model entries. Reasoning levels follow the selected model, and switching models clears unsupported thinking overrides. Context windows now use catalog values for catalog-only models, with custom definitions taking precedence (#1872).
+
 
 ## Unreleased
 

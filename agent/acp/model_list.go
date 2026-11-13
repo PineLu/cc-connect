@@ -21,7 +21,7 @@ func (a *Agent) ListModelsDetail(ctx context.Context) []core.ModelDetail {
 	}
 	a.modelsMu.RLock()
 	defer a.modelsMu.RUnlock()
-	return append([]core.ModelDetail(nil), a.modelsCache...)
+	return append([]core.ModelDetail(nil), a.modelDetailsCache...)
 }
 
 // acpModelDetails maps protocol modelId and display name without conflating
@@ -43,7 +43,7 @@ func acpModelDetails(models []acpModelInfo, current string) []core.ModelDetail {
 	return out
 }
 
-func (a *Agent) reportModels(block acpModelBlock) {
+func (a *Agent) reportModelDetails(block acpModelBlock) {
 	a.mu.RLock()
 	extension := a.modelExtension
 	a.mu.RUnlock()
@@ -53,7 +53,7 @@ func (a *Agent) reportModels(block acpModelBlock) {
 	a.modelsMu.Lock()
 	defer a.modelsMu.Unlock()
 	if block.AvailableModels != nil {
-		a.modelsCache = acpModelDetails(block.AvailableModels, block.CurrentModelID)
+		a.modelDetailsCache = acpModelDetails(block.AvailableModels, block.CurrentModelID)
 	}
 	if block.CurrentModelID != "" {
 		a.modelsCurrent = block.CurrentModelID
