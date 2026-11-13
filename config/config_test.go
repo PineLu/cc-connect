@@ -3605,3 +3605,43 @@ func TestRemoveGlobalProvider_CleansUpProviderRefs(t *testing.T) {
 		t.Errorf("proj2 provider_refs: want [], got %v", refs2)
 	}
 }
+
+func TestEffectiveRichActivityMode(t *testing.T) {
+	global := "counts_only"
+	project := "full"
+	for _, tt := range []struct {
+		name string
+		cfg  Config
+		proj *ProjectConfig
+		want string
+	}{
+		{"default", Config{}, nil, "full"},
+		{"global", Config{Display: DisplayConfig{RichActivityMode: &global}}, nil, "counts_only"},
+		{"project overrides global", Config{Display: DisplayConfig{RichActivityMode: &global}}, &ProjectConfig{Display: &DisplayConfig{RichActivityMode: &project}}, "full"},
+		{"unconfigured project inherits global", Config{Display: DisplayConfig{RichActivityMode: &global}}, &ProjectConfig{}, "counts_only"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := EffectiveRichActivityMode(&tt.cfg, tt.proj); got != tt.want {
+				t.Fatalf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestValidateRichActivityMode(t *testing.T) {
+	invalid := "expanded"
+	valid := "counts_only"
+	global := Config{Display: DisplayConfig{RichActivityMode: &invalid}}
+	if err := global.validate(); err == nil || !strings.Contains(err.Error(), `display.rich_activity_mode must be "full" or "counts_only"`) {
+		t.Fatalf("invalid global value should be rejected, got %v", err)
+	}
+	project := Config{Projects: []ProjectConfig{validProject("demo")}}
+	project.Projects[0].Display = &DisplayConfig{RichActivityMode: &invalid}
+	if err := project.validate(); err == nil || !strings.Contains(err.Error(), `projects[0].display.rich_activity_mode must be "full" or "counts_only"`) {
+		t.Fatalf("invalid project value should be rejected, got %v", err)
+	}
+	project.Projects[0].Display.RichActivityMode = &valid
+	if err := project.validate(); err != nil {
+		t.Fatalf("valid project value rejected: %v", err)
+	}
+}

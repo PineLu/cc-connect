@@ -17506,3 +17506,237 @@ func TestCmdCurrent_UsesNativeSummaryForCurrentAgentSession(t *testing.T) {
 		t.Fatalf("/list item count = %d, want %d\n%s", got, len(nativeSessions), p.sent[0])
 	}
 }
+
+// stubRichCountsPlatform records the actual engine-to-renderer contract without
+// exposing thinking text or tool parameters in the rendered card.
+type stubRichCountsPlatform struct{ *stubRichCardSilentPlatform }
+
+func (p *stubRichCountsPlatform) BuildRichCardCounts(status CardStatus, title string, thinkingEvents, toolCalls int, markdown string, streaming bool, footer string) string {
+	if streaming {
+		return fmt.Sprintf("counts:status=%s thinking=%d tools=%d body=%q title=%q", status, thinkingEvents, toolCalls, markdown, title)
+	}
+	return fmt.Sprintf("final:status=%s body=%q footer=%q", status, markdown, footer)
+}
+
+func TestProcessInteractiveEvents_RichCountsOnlyKeepsFinalAnswer(t *testing.T) {
+	p := &stubRichCountsPlatform{&stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetDisplayConfig(DisplayCfg{
+		Mode: "quiet", CardMode: "rich", RichActivityMode: "counts_only",
+		ThinkingMessages: true, ToolMessages: true,
+	})
+	key := "feishu:count-only"
+	session := e.sessions.GetOrCreateActive(key)
+	agentSession := newControllableSession("s-count-only")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-count-only"}
+	e.interactiveStates[key] = state
+
+	agentSession.events <- Event{Type: EventThinking, Content: "PRIVATE_REASON_1"}
+	agentSession.events <- Event{Type: EventThinking, Content: "PRIVATE_REASON_2"}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "PRIVATE_COMMAND"}
+	agentSession.events <- Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "PRIVATE_TOOL_RESULT"}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "PRIVATE_PATH"}
+	agentSession.events <- Event{Type: EventText, Content: "intermediate"}
+	agentSession.events <- Event{Type: EventResult, Content: "FINAL_ANSWER", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, key, "m-count-only", time.Now(), nil, nil, state.replyCtx, 0)
+
+	starts, streams, updates, _ := p.snapshot()
+	if len(starts) != 1 || len(updates) == 0 {
+		t.Fatalf("expected one card and final update, got starts=%v updates=%v", starts, updates)
+	}
+	all := strings.Join(append(append(starts, streams...), updates...), "\n")
+	for _, forbidden := range []string{"PRIVATE_REASON", "PRIVATE_COMMAND", "PRIVATE_TOOL_RESULT", "PRIVATE_PATH"} {
+		if strings.Contains(all, forbidden) {
+			t.Fatalf("counts-only card leaked %q: %s", forbidden, all)
+		}
+	}
+	if !strings.Contains(all, "thinking=2 tools=2") {
+		t.Fatalf("running counter mismatch: %s", all)
+	}
+	if !strings.Contains(all, `title="耗时 `) {
+		t.Fatalf("running card missing elapsed title: %s", all)
+	}
+	last := updates[len(updates)-1]
+	if !strings.Contains(last, "final:status=done body=\"FINAL_ANSWER\"") {
+		t.Fatalf("final card lost authoritative result: %s", last)
+	}
+	if strings.Contains(last, "thinking=") || strings.Contains(last, "tools=") || strings.Contains(last, "intermediate") {
+		t.Fatalf("completed card retained interim activity: %s", last)
+	}
+}
+
+func TestProcessInteractiveEvents_RichCountsOnlySilentActivity(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		events   []Event
+		wantCard bool
+		wantText string
+	}{
+		{"bare NO_REPLY", []Event{{Type: EventText, Content: "NO_REPLY"}}, false, ""},
+		{"tool then NO_REPLY", []Event{{Type: EventToolUse, ToolName: "Bash", ToolInput: "echo ok"}, {Type: EventText, Content: "NO_REPLY"}}, true, "(empty response)"},
+		{"thinking then NO_REPLY", []Event{{Type: EventThinking, Content: "private reasoning"}, {Type: EventText, Content: "NO_REPLY"}}, true, "(empty response)"},
+		{"partial text then NO_REPLY", []Event{{Type: EventText, Content: "Visible text"}, {Type: EventText, Content: "\nNO_REPLY"}}, true, "Visible text"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &stubRichCountsPlatform{&stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}}
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "rich", RichActivityMode: "counts_only", ThinkingMessages: true, ToolMessages: true})
+			key := "feishu:counts-silent-" + tt.name
+			session := e.sessions.GetOrCreateActive(key)
+			agentSession := newControllableSession("counts-silent")
+			state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-counts-silent"}
+			e.interactiveStates[key] = state
+			for _, event := range tt.events {
+				agentSession.events <- event
+			}
+			agentSession.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
+			e.processInteractiveEvents(state, session, e.sessions, key, "m-counts-silent", time.Now(), nil, nil, state.replyCtx, 0)
+			starts, streams, updates, deletes := p.snapshot()
+			if tt.wantCard {
+				if len(starts) != 1 || len(updates) == 0 || deletes != 0 {
+					t.Fatalf("card should remain, got starts=%d updates=%d deletes=%d", len(starts), len(updates), deletes)
+				}
+				last := updates[len(updates)-1]
+				if !strings.Contains(last, "status=done") || !strings.Contains(last, tt.wantText) || strings.Contains(last, "NO_REPLY") || strings.Contains(last, "thinking=") || strings.Contains(last, "tools=") {
+					t.Fatalf("invalid completed silent card: %q", last)
+				}
+			} else if len(starts) != 0 || len(streams) != 0 || len(updates) != 0 || deletes != 0 {
+				t.Fatalf("bare NO_REPLY must stay silent, got starts=%v streams=%v updates=%v deletes=%d", starts, streams, updates, deletes)
+			}
+		})
+	}
+}
+
+// On a successful counts-only error-card update the error belongs in that
+// card, not in a duplicate message. Failing the patch retains the existing
+// standalone error-message fallback.
+type stubRichCountsFailUpdatePlatform struct{ *stubRichCountsPlatform }
+
+func (*stubRichCountsFailUpdatePlatform) UpdateMessage(context.Context, any, string) error {
+	return errors.New("feishu update rejected")
+}
+
+func TestProcessInteractiveEvents_RichCountsOnlyErrorCard(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		partial    string
+		failUpdate bool
+	}{
+		{"no response", "", false},
+		{"preserve partial", "Progress already shown", false},
+		{"update rejected", "", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			base := &stubRichCountsPlatform{&stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}}
+			var platform Platform = base
+			if tt.failUpdate {
+				platform = &stubRichCountsFailUpdatePlatform{base}
+			}
+			e := NewEngine("test", &stubAgent{}, []Platform{platform}, "", LangEnglish)
+			e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "rich", RichActivityMode: "counts_only", ThinkingMessages: true, ToolMessages: true})
+			key := "feishu:counts-error-" + tt.name
+			session := e.sessions.GetOrCreateActive(key)
+			agentSession := newControllableSession("counts-error")
+			state := &interactiveState{agentSession: agentSession, platform: platform, replyCtx: "ctx-counts-error"}
+			e.interactiveStates[key] = state
+			agentSession.events <- Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "private command"}
+			if tt.partial != "" {
+				agentSession.events <- Event{Type: EventText, Content: tt.partial}
+			}
+			agentSession.events <- Event{Type: EventError, Error: errors.New("expected failure")}
+			e.processInteractiveEvents(state, session, e.sessions, key, "m-counts-error", time.Now(), nil, nil, state.replyCtx, 0)
+			starts, _, updates, deletes := base.snapshot()
+			if len(starts) != 1 || deletes != 0 {
+				t.Fatalf("error card should not disappear, starts=%d deletes=%d", len(starts), deletes)
+			}
+			if tt.failUpdate {
+				if len(base.sent) != 1 || !strings.Contains(base.sent[0], "expected failure") {
+					t.Fatalf("failed card update should send fallback, got %v", base.sent)
+				}
+				return
+			}
+			if len(base.sent) != 0 {
+				t.Fatalf("successful card update should not duplicate error: %v", base.sent)
+			}
+			if len(updates) == 0 {
+				t.Fatal("missing error card update")
+			}
+			last := updates[len(updates)-1]
+			if !strings.Contains(last, "status=error") || !strings.Contains(last, "expected failure") || !strings.Contains(last, tt.partial) || strings.Contains(last, "private command") {
+				t.Fatalf("incomplete or leaking error card: %q", last)
+			}
+		})
+	}
+}
+
+// Stub that proposes a two-card split at the sixth table. counts_only should
+// retain the normal table overflow behavior and forward both rendered cards.
+type stubRichCountsSplitterPlatform struct {
+	*stubRichCountsPlatform
+	splitCalls int
+}
+
+func (p *stubRichCountsSplitterPlatform) SplitMarkdownByTables(md string, maxTables int) []string {
+	p.splitCalls++
+	split := strings.Index(md, "| Table 6 |")
+	if split < 0 {
+		return []string{md}
+	}
+	return []string{md[:split], md[split:]}
+}
+
+func TestProcessInteractiveEvents_RichCountsOnlySplitsSixTablesIntoRichCards(t *testing.T) {
+	p := &stubRichCountsSplitterPlatform{stubRichCountsPlatform: &stubRichCountsPlatform{
+		stubRichCardSilentPlatform: &stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}},
+	}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "rich", RichActivityMode: "counts_only", ThinkingMessages: true, ToolMessages: true})
+	key := "feishu:counts-six-tables"
+	session := e.sessions.GetOrCreateActive(key)
+	agentSession := newControllableSession("counts-six-tables")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-six-tables"}
+	e.interactiveStates[key] = state
+
+	var response strings.Builder
+	for i := 1; i <= 6; i++ {
+		fmt.Fprintf(&response, "| Table %d | Value |\n|---|---|\n| row | %d |\n\n", i, i)
+	}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "report"}
+	agentSession.events <- Event{Type: EventResult, Content: response.String(), Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, key, "m-six-tables", time.Now(), nil, nil, state.replyCtx, 0)
+
+	starts, _, updates, deletes := p.snapshot()
+	if p.splitCalls != 1 {
+		t.Fatalf("counts_only should use the normal table splitter; calls=%d", p.splitCalls)
+	}
+	if len(starts) != 1 || len(p.sent) != 1 || deletes != 0 {
+		t.Fatalf("expected one primary card and one overflow card: starts=%d sent=%d deleted=%d", len(starts), len(p.sent), deletes)
+	}
+	if len(updates) == 0 {
+		t.Fatal("no final card update")
+	}
+	last := updates[len(updates)-1]
+	if !strings.Contains(last, "status=done") || !strings.Contains(last, "Table 1") || strings.Contains(last, "Table 6") {
+		t.Fatalf("primary final card must contain only first five tables: %q", last)
+	}
+	if !strings.Contains(p.sent[0], "status=done") || !strings.Contains(p.sent[0], "Table 6") || strings.Contains(p.sent[0], "Table 1") {
+		t.Fatalf("overflow card must contain sixth table: %q", p.sent[0])
+	}
+}
+
+func TestFormatRichCardElapsed(t *testing.T) {
+	for _, tt := range []struct {
+		duration time.Duration
+		want     string
+	}{
+		{-time.Second, "0秒"},
+		{0, "0秒"},
+		{59 * time.Second, "59秒"},
+		{61 * time.Second, "1分01秒"},
+		{61*time.Minute + 3*time.Second, "1小时01分"},
+	} {
+		if got := formatRichCardElapsed(tt.duration); got != tt.want {
+			t.Errorf("formatRichCardElapsed(%v) = %q, want %q", tt.duration, got, tt.want)
+		}
+	}
+}

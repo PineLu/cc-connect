@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -2833,5 +2834,128 @@ func TestBuildReplyBodyUUID(t *testing.T) {
 	with := p.buildReplyMessageReqBody(rc, larkim.MsgTypeText, `{"text":"b"}`, "idem-1")
 	if with.Uuid == nil || *with.Uuid != "idem-1" {
 		t.Fatalf("uuid not propagated into reply body: %+v", with.Uuid)
+	}
+}
+
+func TestBuildRichCardCounts_OnlyCountsWhileStreaming(t *testing.T) {
+	pAny, err := New(map[string]any{"app_id": "cli_xxx", "app_secret": "secret", "enable_feishu_card": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := pAny.(*interactivePlatform).Platform
+	working := p.BuildRichCardCounts(core.CardStatusWorking, "", 7, 12, "BODY", true, "")
+	if panels := collectCardPanels(t, working); len(panels) != 0 {
+		t.Fatalf("counts-only card must not have collapsible panels: %#v", panels)
+	}
+	for _, want := range []string{"思考事件 7", "工具调用 12", "BODY"} {
+		if !strings.Contains(working, want) {
+			t.Fatalf("working card missing %q: %s", want, working)
+		}
+	}
+	for _, forbidden := range []string{"collapsible_panel", "Thinking...", "No tool steps"} {
+		if strings.Contains(working, forbidden) {
+			t.Fatalf("working card leaked activity detail %q: %s", forbidden, working)
+		}
+	}
+	done := p.BuildRichCardCounts(core.CardStatusDone, "", 7, 12, "FINAL BODY", false, "工具 12 · 用时 30 秒")
+	if panels := collectCardPanels(t, done); len(panels) != 0 {
+		t.Fatalf("completed card must not have panels: %#v", panels)
+	}
+	if !strings.Contains(done, "FINAL BODY") || !strings.Contains(done, "工具 12") {
+		t.Fatalf("completed card lost body/footer: %s", done)
+	}
+	if strings.Contains(done, "思考事件 7") || strings.Contains(done, "工具调用 12") {
+		t.Fatalf("completed card must remove transient counters: %s", done)
+	}
+	if empty := p.BuildRichCardCounts(core.CardStatusThinking, "", 0, 0, "", true, ""); strings.Contains(empty, "思考事件") || strings.Contains(empty, "collapsible_panel") {
+		t.Fatalf("zero-count card should not have activity area: %s", empty)
+	}
+	if failed := p.BuildRichCardCounts(core.CardStatusError, "", 7, 12, "ERROR BODY", false, "工具 12"); strings.Contains(failed, "思考事件") || strings.Contains(failed, "collapsible_panel") || !strings.Contains(failed, "ERROR BODY") {
+		t.Fatalf("error card should not leak activity: %s", failed)
+	}
+}
+
+func TestBuildRichCardCounts_SixTablesPreservedWithinLimit(t *testing.T) {
+	var text strings.Builder
+	for i := 1; i <= 6; i++ {
+		fmt.Fprintf(&text, "| Heading %d | Value |\n|---|---|\n| Row | %d |\n\n", i, i)
+	}
+	p := &Platform{}
+	cardJSON := p.BuildRichCardCounts(core.CardStatusDone, "", 1, 23, text.String(), false, "tools 23")
+	if len(cardJSON) > maxRichCardJSONBytes {
+		t.Fatalf("card payload too large: %d", len(cardJSON))
+	}
+	var card struct {
+		Body struct {
+			Elements []struct {
+				Tag     string `json:"tag"`
+				Content string `json:"content"`
+			} `json:"elements"`
+		} `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(cardJSON), &card); err != nil {
+		t.Fatal(err)
+	}
+	var markdown string
+	for _, el := range card.Body.Elements {
+		if el.Tag == "markdown" {
+			markdown += el.Content
+		}
+	}
+	if count := len(findMarkdownTablesOutsideCodeBlocks(markdown)); count > maxCardTables {
+		t.Fatalf("card still has %d Markdown tables, max %d", count, maxCardTables)
+	}
+	for i := 1; i <= 6; i++ {
+		if !strings.Contains(markdown, fmt.Sprintf("Heading %d", i)) {
+			t.Fatalf("missing content from table %d", i)
+		}
+	}
+	if !strings.Contains(markdown, "```") {
+		t.Fatal("sixth table should be fenced to comply with Feishu's 5-table limit")
+	}
+}
+
+func TestBuildReplyContent_PrebuiltCardJSONSentAsInteractive(t *testing.T) {
+	prebuilt := buildRichCard(core.CardStatusDone, "", nil, "Final report", false, "tools 3")
+	msgType, body := buildReplyContent(prebuilt)
+	if msgType != larkim.MsgTypeInteractive || body != prebuilt {
+		t.Fatalf("prebuilt card must pass through unchanged as interactive, type=%s", msgType)
+	}
+	invalid := `{"schema":"2.0","body":`
+	msgType, body = buildReplyContent(invalid)
+	if msgType == larkim.MsgTypeInteractive && body == invalid {
+		t.Fatal("invalid card JSON must not pass through as interactive")
+	}
+}
+
+func TestBuildRichCardCounts_ElapsedTitleOnlyWhileWorking(t *testing.T) {
+	p := &Platform{}
+	for _, tt := range []struct {
+		status    core.CardStatus
+		streaming bool
+		want      string
+	}{
+		{core.CardStatusThinking, true, " • 耗时 43秒"},
+		{core.CardStatusWorking, true, " • 耗时 43秒"},
+		{core.CardStatusDone, false, "Done"},
+		{core.CardStatusError, false, "Error"},
+	} {
+		card := p.BuildRichCardCounts(tt.status, "耗时 43秒", 3, 6, "Answer", tt.streaming, "")
+		var payload struct {
+			Header struct {
+				Title struct {
+					Content string `json:"content"`
+				} `json:"title"`
+			} `json:"header"`
+		}
+		if err := json.Unmarshal([]byte(card), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(payload.Header.Title.Content, tt.want) {
+			t.Errorf("status %s title %q missing %q", tt.status, payload.Header.Title.Content, tt.want)
+		}
+		if !tt.streaming && strings.Contains(payload.Header.Title.Content, "耗时 43秒") {
+			t.Errorf("finished title retained running elapsed: %q", payload.Header.Title.Content)
+		}
 	}
 }

@@ -4570,6 +4570,12 @@ func stripModelFillerLines(s string) string {
 }
 
 func buildReplyContent(content string) (msgType string, body string) {
+	// The rich-card engine may pass a pre-built Card 2.0 JSON through Send
+	// when the final Patch fails or an additional card is required. Forward
+	// that card as an interactive message, not escaped JSON shown to the user.
+	if isCardJSON(content) && json.Valid([]byte(content)) {
+		return larkim.MsgTypeInteractive, content
+	}
 	content = stripModelFillerLines(content)
 	content = prepareFeishuMentionSyntax(content)
 	if hasFeishuTextMention(content) || !containsMarkdown(content) {
@@ -8700,6 +8706,10 @@ const maxRichCardJSONBytes = 28000
 
 type richCardOptions struct {
 	streamingConfig map[string]any
+	countsOnly      bool
+	thinkingEvents  int
+	toolCalls       int
+	titleSuffix     string
 }
 
 // buildRichCard renders a Card 2.0 "single-card" turn with collapsible
@@ -8749,22 +8759,25 @@ func buildRichCard(status core.CardStatus, _ string, steps []core.ToolStep, mark
 }
 
 func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markdown string, streaming bool, statusFooter string, options ...richCardOptions) ([]byte, error) {
-	reasoningSteps, toolSteps := splitRichStepsByLane(steps)
+	countsOnly := len(options) > 0 && options[0].countsOnly
 	panelMaps := make([]map[string]any, 0, 2)
-	if len(reasoningSteps) > 0 {
-		panelMaps = append(panelMaps, buildRichPanel(
-			richLaneTitle("Reasoning", len(reasoningSteps)),
-			richPanelElements(reasoningSteps, "Thinking..."),
-		))
-	}
-	if len(toolSteps) > 0 {
-		panelMaps = append(panelMaps, buildRichPanel(
-			richLaneTitle("Tools", len(toolSteps)),
-			richPanelElements(toolSteps, "No tool steps"),
-		))
-	}
-	if len(panelMaps) == 0 && streaming {
-		panelMaps = append(panelMaps, buildRichPanel("Reasoning", richPanelElements(nil, "Thinking...")))
+	if !countsOnly {
+		reasoningSteps, toolSteps := splitRichStepsByLane(steps)
+		if len(reasoningSteps) > 0 {
+			panelMaps = append(panelMaps, buildRichPanel(
+				richLaneTitle("Reasoning", len(reasoningSteps)),
+				richPanelElements(reasoningSteps, "Thinking..."),
+			))
+		}
+		if len(toolSteps) > 0 {
+			panelMaps = append(panelMaps, buildRichPanel(
+				richLaneTitle("Tools", len(toolSteps)),
+				richPanelElements(toolSteps, "No tool steps"),
+			))
+		}
+		if len(panelMaps) == 0 && streaming {
+			panelMaps = append(panelMaps, buildRichPanel("Reasoning", richPanelElements(nil, "Thinking...")))
+		}
 	}
 
 	markdownMap := map[string]any{
@@ -8793,6 +8806,15 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 	}
 
 	var elements []map[string]any
+	if countsOnly && streaming && (options[0].thinkingEvents > 0 || options[0].toolCalls > 0) {
+		elements = append(elements, map[string]any{
+			"tag": "div",
+			"text": map[string]any{
+				"tag": "plain_text", "text_size": "notation", "text_color": "grey",
+				"content": fmt.Sprintf("思考事件 %d  ·  工具调用 %d", options[0].thinkingEvents, options[0].toolCalls),
+			},
+		})
+	}
 	if len(panelMaps) > 0 {
 		elements = append(elements, panelMaps...)
 		elements = append(elements, markdownMap)
@@ -8818,6 +8840,9 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 	case core.CardStatusThinking, core.CardStatusWorking:
 		headerTemplate = "blue"
 		headerTitle = pickThinkingVerb()
+	}
+	if countsOnly && streaming && len(options) > 0 && options[0].titleSuffix != "" {
+		headerTitle += " • " + options[0].titleSuffix
 	}
 
 	card := map[string]any{
@@ -8931,6 +8956,18 @@ func splitMarkdownByTables(md string, maxTables int) []string {
 // splits it back into one dim notation block per line.
 func (p *Platform) BuildRichCard(status core.CardStatus, title string, steps []core.ToolStep, markdown string, streaming bool, statusFooter string) string {
 	return buildRichCard(status, title, steps, markdown, streaming, statusFooter, richCardOptions{streamingConfig: p.streamingConfig})
+}
+
+// BuildRichCardCounts implements core.RichCardCountsRenderer. It renders only
+// event counts while the turn runs and removes the activity row on completion.
+func (p *Platform) BuildRichCardCounts(status core.CardStatus, title string, thinkingEvents, toolCalls int, markdown string, streaming bool, statusFooter string) string {
+	return buildRichCard(status, title, nil, markdown, streaming, statusFooter, richCardOptions{
+		streamingConfig: p.streamingConfig,
+		countsOnly:      true,
+		thinkingEvents:  thinkingEvents,
+		toolCalls:       toolCalls,
+		titleSuffix:     title,
+	})
 }
 
 // SplitMarkdownByTables implements core.MarkdownTableSplitter.

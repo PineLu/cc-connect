@@ -208,6 +208,7 @@ const (
 type DisplayConfig struct {
 	Mode                 *string `toml:"mode"`                   // "full" (default), "compact", or "quiet"
 	CardMode             *string `toml:"card_mode"`              // "legacy" (default) or "rich" (Card 2.0 Feishu)
+	RichActivityMode     *string `toml:"rich_activity_mode"`     // "full" (default) or "counts_only" for active rich cards
 	ThinkingMessages     *bool   `toml:"thinking_messages"`      // whether thinking messages are shown; default true
 	ThinkingMaxLen       *int    `toml:"thinking_max_len"`       // max chars for thinking messages; 0 = no truncation; default 300
 	ToolMaxLen           *int    `toml:"tool_max_len"`           // max chars for tool use messages; 0 = no truncation; default 500
@@ -1078,6 +1079,18 @@ func EffectiveCardMode(cfg *Config, proj *ProjectConfig) string {
 	return "legacy"
 }
 
+// EffectiveRichActivityMode applies a project override to the rich-card
+// activity display mode while preserving the default "full" behavior.
+func EffectiveRichActivityMode(cfg *Config, proj *ProjectConfig) string {
+	if proj != nil && proj.Display != nil && proj.Display.RichActivityMode != nil {
+		return strings.ToLower(strings.TrimSpace(*proj.Display.RichActivityMode))
+	}
+	if cfg.Display.RichActivityMode != nil {
+		return strings.ToLower(strings.TrimSpace(*cfg.Display.RichActivityMode))
+	}
+	return "full"
+}
+
 // validatePermissive is like validate but skips the "at least one platform"
 // requirement so that commands like `cc-connect web` can operate on agent-only
 // configs before platforms have been set up.
@@ -1174,6 +1187,13 @@ func validateDisplayConfig(prefix string, display *DisplayConfig) error {
 		case "legacy", "rich":
 		default:
 			return fmt.Errorf("config: %s.card_mode must be \"legacy\" or \"rich\"", prefix)
+		}
+	}
+	if display.RichActivityMode != nil {
+		switch strings.ToLower(strings.TrimSpace(*display.RichActivityMode)) {
+		case "full", "counts_only":
+		default:
+			return fmt.Errorf("config: %s.rich_activity_mode must be \"full\" or \"counts_only\"", prefix)
 		}
 	}
 	if display.HistoryMaxLen != nil && *display.HistoryMaxLen < 0 {

@@ -90,6 +90,12 @@ type RichCardSupporter interface {
 	BuildRichCard(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, statusFooter string) string
 }
 
+// RichCardCountsRenderer is an optional rich-card renderer. While streaming it
+// shows only activity counts; completed cards contain no activity section.
+type RichCardCountsRenderer interface {
+	BuildRichCardCounts(status CardStatus, title string, thinkingEvents, toolCalls int, markdown string, streaming bool, statusFooter string) string
+}
+
 // RichCardMarkdownResolver is an optional interface for platforms that need to
 // pre-process rich-card markdown before it is rendered or streamed.
 //
