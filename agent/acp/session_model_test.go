@@ -250,3 +250,31 @@ func TestACPConfigOptionsModelPickerAndSwitchProtocol(t *testing.T) {
 		t.Fatalf("model switch did not update current session: %+v", details)
 	}
 }
+
+func TestACPConfigOptionsNonStringValuesDoNotBlockSessionNew(t *testing.T) {
+	// Hermes may return boolean configuration settings alongside the model
+	// selector. They must not make the entire session/new response invalid.
+	var result struct {
+		SessionID     string            `json:"sessionId"`
+		ConfigOptions []acpConfigOption `json:"configOptions"`
+	}
+	response := `{
+		"sessionId":"hermes-session",
+		"configOptions":[
+			{"id":"auto_approve","type":"boolean","currentValue":true},
+			{"id":"verbosity","type":"select","currentValue":false,"options":[{"value":false,"name":"Off"}]},
+			{"id":"model","type":"select","currentValue":"model-a","options":[{"value":"model-a","name":"Model A"}]}
+		]
+	}`
+	if err := json.Unmarshal([]byte(response), &result); err != nil {
+		t.Fatalf("session/new with non-string config option: %v", err)
+	}
+	if result.SessionID != "hermes-session" {
+		t.Fatalf("session ID = %q", result.SessionID)
+	}
+	s, _, _ := newTestSession(t, &Agent{modelExtension: "generic"})
+	s.absorbConfigOptions(result.ConfigOptions)
+	if got := s.SessionModelDetails(); len(got) != 1 || got[0].Name != "model-a" || !got[0].Current {
+		t.Fatalf("model selector lost after mixed options: %+v", got)
+	}
+}

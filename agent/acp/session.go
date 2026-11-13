@@ -471,15 +471,23 @@ func (s *acpSession) absorbModes(block *acpModesBlock) {
 }
 
 type acpConfigOption struct {
-	Type         string `json:"type"`
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	CurrentValue string `json:"currentValue"`
+	Type         string          `json:"type"`
+	ID           string          `json:"id"`
+	Name         string          `json:"name"`
+	CurrentValue json.RawMessage `json:"currentValue"`
 	Options      []struct {
-		Value       string `json:"value"`
-		Name        string `json:"name"`
-		Description string `json:"description"`
+		Value       json.RawMessage `json:"value"`
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
 	} `json:"options"`
+}
+
+// Config options are not all string-valued (e.g. boolean toggles). Only the
+// model selector is interpreted here, and its wire values must be strings.
+func acpConfigString(raw json.RawMessage) string {
+	var value string
+	_ = json.Unmarshal(raw, &value)
+	return value
 }
 
 func (s *acpSession) absorbConfigOptions(options []acpConfigOption) {
@@ -487,23 +495,25 @@ func (s *acpSession) absorbConfigOptions(options []acpConfigOption) {
 		if opt.ID != "model" {
 			continue
 		}
+		currentModel := acpConfigString(opt.CurrentValue)
 		models := make([]core.ModelOption, 0, len(opt.Options))
 		details := make([]acpModelInfo, 0, len(opt.Options))
 		for _, o := range opt.Options {
-			if strings.TrimSpace(o.Value) == "" {
+			value := acpConfigString(o.Value)
+			if strings.TrimSpace(value) == "" {
 				continue
 			}
 			alias := o.Name
 			if alias == "" {
-				alias = o.Value
+				alias = value
 			}
 			models = append(models, core.ModelOption{
-				Name:  o.Value,
+				Name:  value,
 				Alias: alias,
 				Desc:  o.Description,
 			})
 			details = append(details, acpModelInfo{
-				ID:          o.Value,
+				ID:          value,
 				Name:        alias,
 				Description: o.Description,
 			})
@@ -516,15 +526,15 @@ func (s *acpSession) absorbConfigOptions(options []acpConfigOption) {
 			s.models = details
 			s.modelConfigOption = true
 		}
-		if opt.CurrentValue != "" {
-			s.currentModel = opt.CurrentValue
+		if currentModel != "" {
+			s.currentModel = currentModel
 		}
 		s.modelMu.Unlock()
 		if s.callbacks != nil {
-			s.callbacks.reportModels(opt.CurrentValue, models)
+			s.callbacks.reportModels(currentModel, models)
 			if r, ok := s.callbacks.(interface{ reportModelDetails(acpModelBlock) }); ok && opt.Options != nil {
 				r.reportModelDetails(acpModelBlock{
-					CurrentModelID:  opt.CurrentValue,
+					CurrentModelID:  currentModel,
 					AvailableModels: details,
 				})
 			}
