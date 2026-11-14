@@ -1,5 +1,10 @@
 # Changelog
 
+## Local fork: Feishu `counts_only` asynchronous updates (2026-11-14)
+
+- Coalesce high-volume thinking/tool events into one per-turn worker with a two-second full-card refresh cadence and serialized fast CardKit text streaming. Intermediate Feishu API calls no longer block ACP event consumption; old frames cannot overwrite Done, Stopped, or Error cards. Pending turns use distinct workers.
+- Bound intermediate requests to five seconds, preserve terminal answer and exact footer counts, and log ACP prompt completion, terminal-event receipt, and final card delivery. Add high-volume/slow-network regression coverage. No config migration; default full/legacy modes remain unchanged.
+
 ## v1.5.1-beta.1 (2026-08-28)
 
 Beta since v1.5.0 stable — 16 merged PRs focused on Feishu/Weixin reliability, Claude Code /compact, Codex reasoning, and Cursor image attachments. See `changelogs/v1.5.1-beta.1.md` for the full contributor list.

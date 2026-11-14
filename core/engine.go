@@ -5529,6 +5529,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var lastRichCardLen int
 	var cardMessageID any
 	var partialText string
+	var countsCardUpdates *richCountsUpdater
+	stopCountsCardUpdates := func() {
+		if countsCardUpdates != nil {
+			countsCardUpdates.Close()
+			countsCardUpdates = nil
+		}
+	}
+	defer stopCountsCardUpdates()
 	triggerAutoCompress := false
 	pendingSend := sendDone
 
@@ -5586,6 +5594,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// interactive state. Finalize it here when /stop (including the card action)
 	// closes stopCh, so a newly resumed turn cannot be patched accidentally.
 	finalizeStoppedCard := func() {
+		stopCountsCardUpdates()
 		if cardMessageID == nil || e.display.CardMode != "rich" || e.display.RichActivityMode != "counts_only" {
 			return
 		}
@@ -5817,6 +5826,32 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			return richCardSupporter.BuildRichCard(status, title, steps, resolved, streaming, statusFooter)
 		}
+		queueCountsCard := func(status CardStatus) {
+			if !countsOnly || cardMessageID == nil {
+				return
+			}
+			updater, ok := p.(MessageUpdater)
+			if !ok {
+				return
+			}
+			if countsCardUpdates == nil {
+				streamer, _ := p.(RichCardTextStreamer)
+				countsCardUpdates = newRichCountsUpdater(e.ctx, updater, streamer, p.Name())
+			}
+			// Snapshot all content on the event goroutine. The worker never
+			// reads mutable per-turn counters or shared interactive state.
+			body := partialText
+			if couldBeSilentPrefix(body) {
+				body = ""
+			}
+			card := buildResolvedRichCard(status, "", toolSteps, body, true,
+				e.composeRichStatusFooter(true, turnStart, replyAgent, turnAgentSession, workspaceDir))
+			countsCardUpdates.Queue(richCountsFrame{
+				handle: cardMessageID,
+				card:   card,
+				text:   resolveRichCardMarkdown(body, false),
+			})
+		}
 
 		switch event.Type {
 		case EventModelSwitch:
@@ -5868,12 +5903,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							cardMessageID = handle
 						}
 					}
-				} else if updater, ok := p.(MessageUpdater); ok {
-					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
-					if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
-						slog.Debug("rich card: failed to update thinking card", "platform", p.Name(), "error", err)
+				} else if !countsOnly {
+					if updater, ok := p.(MessageUpdater); ok {
+						card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+						if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
+							slog.Debug("rich card: failed to update thinking card", "platform", p.Name(), "error", err)
+						}
 					}
 				}
+				queueCountsCard(CardStatusThinking)
 				break
 			}
 			// When thinking messages are hidden, behavior depends on display mode:
@@ -5957,12 +5995,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							cardMessageID = handle
 						}
 					}
-				} else if updater, ok := p.(MessageUpdater); ok {
-					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
-					if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
-						slog.Debug("rich card: failed to update tool card", "platform", p.Name(), "error", err)
+				} else if !countsOnly {
+					if updater, ok := p.(MessageUpdater); ok {
+						card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+						if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
+							slog.Debug("rich card: failed to update tool card", "platform", p.Name(), "error", err)
+						}
 					}
 				}
+				queueCountsCard(CardStatusWorking)
 				break
 			}
 			// When tool messages are hidden, behavior depends on display mode:
@@ -6186,38 +6227,43 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 									}
 								}
 							}
-							// Throttle: cardkit-v1 streaming text path uses tighter limits (200ms / 20 chars)
-							// for smoother typewriter UX; full-card Patch fallback keeps the original 1500ms / 30 chars.
-							streamer, hasStreamer := p.(RichCardTextStreamer)
-							throttleDur := 1500 * time.Millisecond
-							throttleChars := 30
-							if hasStreamer && cardMessageID != nil {
-								throttleDur = 200 * time.Millisecond
-								throttleChars = 20
-							}
-							if cardMessageID != nil && (time.Since(lastRichCardUpdate) > throttleDur || len(partialText)-lastRichCardLen > throttleChars) {
-								// Prefer per-element streaming text update (cardkit-v1) when available;
-								// it engages Lark's native typewriter rendering. Falls back to
-								// full-card Patch on ErrNotSupported (handle without cardID) or any error.
-								streamed := false
-								if hasStreamer {
-									streamBody := resolveRichCardMarkdown(partialText, false)
-									if err := streamer.StreamRichCardText(e.ctx, cardMessageID, streamBody); err == nil {
-										lastRichCardUpdate = time.Now()
-										lastRichCardLen = len(partialText)
-										streamed = true
-									} else if !errors.Is(err, ErrNotSupported) {
-										slog.Debug("rich card: streaming text update failed, falling back to full Patch", "platform", p.Name(), "error", err)
-									}
+							if countsOnly {
+								// Keep full-card and text streaming updates on one per-turn worker.
+								queueCountsCard(CardStatusWorking)
+							} else {
+								// Throttle: cardkit-v1 streaming text path uses tighter limits (200ms / 20 chars)
+								// for smoother typewriter UX; full-card Patch fallback keeps the original 1500ms / 30 chars.
+								streamer, hasStreamer := p.(RichCardTextStreamer)
+								throttleDur := 1500 * time.Millisecond
+								throttleChars := 30
+								if hasStreamer && cardMessageID != nil {
+									throttleDur = 200 * time.Millisecond
+									throttleChars = 20
 								}
-								if !streamed {
-									card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
-									if updater, ok := p.(MessageUpdater); ok {
-										if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err == nil {
+								if cardMessageID != nil && (time.Since(lastRichCardUpdate) > throttleDur || len(partialText)-lastRichCardLen > throttleChars) {
+									// Prefer per-element streaming text update (cardkit-v1) when available;
+									// it engages Lark's native typewriter rendering. Falls back to
+									// full-card Patch on ErrNotSupported (handle without cardID) or any error.
+									streamed := false
+									if hasStreamer {
+										streamBody := resolveRichCardMarkdown(partialText, false)
+										if err := streamer.StreamRichCardText(e.ctx, cardMessageID, streamBody); err == nil {
 											lastRichCardUpdate = time.Now()
 											lastRichCardLen = len(partialText)
-										} else {
-											slog.Debug("rich card: failed to update text card", "platform", p.Name(), "error", err)
+											streamed = true
+										} else if !errors.Is(err, ErrNotSupported) {
+											slog.Debug("rich card: streaming text update failed, falling back to full Patch", "platform", p.Name(), "error", err)
+										}
+									}
+									if !streamed {
+										card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+										if updater, ok := p.(MessageUpdater); ok {
+											if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err == nil {
+												lastRichCardUpdate = time.Now()
+												lastRichCardLen = len(partialText)
+											} else {
+												slog.Debug("rich card: failed to update text card", "platform", p.Name(), "error", err)
+											}
 										}
 									}
 								}
@@ -6366,6 +6412,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 				continue
 			}
+			slog.Info("agent terminal event received", "session", sessionKey,
+				"thinking_events", thinkingEvents, "tools", toolCount)
+			stopCountsCardUpdates()
 			cp.Finalize(ProgressCardStateCompleted)
 			// Use state.agentSession.CurrentSessionID() instead of event.SessionID.
 			// event.SessionID may be empty in some cases, causing the agent_session_id
@@ -6670,7 +6719,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						card := buildResolvedRichCard(CardStatusDone, "", toolSteps, silentBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir, toolCount, thinkingEvents))
 						if updater, ok := p.(MessageUpdater); ok {
 							if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
-								slog.Debug("rich card: failed to finalize card on silent reply", "platform", p.Name(), "error", err)
+								slog.Warn("rich card: failed to finalize card on silent reply", "platform", p.Name(), "error", err)
 							}
 						}
 					} else {
@@ -6719,11 +6768,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 					if updater, ok := p.(MessageUpdater); ok {
 						if err := updater.UpdateMessage(e.ctx, cardMessageID, finalCard); err != nil {
-							slog.Debug("rich card: final update failed, falling back to send", "platform", p.Name(), "error", err)
+							slog.Warn("rich card: final update failed, falling back to send", "platform", p.Name(), "error", err)
 							if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
 								slog.Error("failed to send rich card reply", "error", err)
 								return
 							}
+						} else {
+							slog.Info("rich card: final update succeeded", "platform", p.Name(),
+								"mode", e.display.RichActivityMode, "tools", toolCount, "thinking_events", thinkingEvents)
 						}
 					}
 				} else {
@@ -6899,6 +6951,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				e.i18n.DetectAndSet(queued.content)
 
 				// Reset per-turn state for the next turn
+				stopCountsCardUpdates()
 				msgID = queued.messageID
 				textParts = nil
 				segmentStart = 0
@@ -6993,6 +7046,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return
 
 		case EventError:
+			stopCountsCardUpdates()
 			cp.Finalize(ProgressCardStateFailed)
 			sp.discard()
 			// A backend can create its resumable session before a turn fails

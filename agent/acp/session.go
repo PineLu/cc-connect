@@ -1238,13 +1238,17 @@ func (s *acpSession) Send(prompt string, messageID string, images []core.ImageAt
 	}
 
 	slog.Debug("acp: sending session/prompt", "session_id", sid, "prompt_len", len(prompt))
+	promptStarted := time.Now()
 	s.promptInFlight.Add(1)
 	res, err := s.tr.call(s.ctx, "session/prompt", params)
 	if err != nil {
+		slog.Warn("acp: session/prompt failed", "session_id", sid, "elapsed", time.Since(promptStarted))
 		s.promptInFlight.Add(-1)
 		s.emit(core.Event{Type: core.EventError, Error: err})
 		return fmt.Errorf("acp: session/prompt: %w", err)
 	}
+	slog.Info("acp: session/prompt completed", "session_id", sid,
+		"elapsed", time.Since(promptStarted), "response_bytes", len(res))
 	slog.Debug("acp: session/prompt response", "session_id", sid, "response_len", len(res), "response", string(res))
 	// Merge per-turn token usage (input/output/total/cache) for the reply footer.
 	s.absorbPromptUsage(res)

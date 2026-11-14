@@ -17525,6 +17525,8 @@ func TestProcessInteractiveEvents_RichCountsOnlyKeepsFinalAnswer(t *testing.T) {
 		Mode: "quiet", CardMode: "rich", RichActivityMode: "counts_only",
 		ThinkingMessages: true, ToolMessages: true,
 	})
+	e.SetReplyFooterEnabled(true)
+	e.SetFooterTemplate("{{.ThinkingEventsText}} · {{.ToolCallsText}}")
 	key := "feishu:count-only"
 	session := e.sessions.GetOrCreateActive(key)
 	agentSession := newControllableSession("s-count-only")
@@ -17550,15 +17552,17 @@ func TestProcessInteractiveEvents_RichCountsOnlyKeepsFinalAnswer(t *testing.T) {
 			t.Fatalf("counts-only card leaked %q: %s", forbidden, all)
 		}
 	}
-	if !strings.Contains(all, "thinking=2 tools=2") {
-		t.Fatalf("running counter mismatch: %s", all)
-	}
 	if !strings.Contains(all, `title="耗时 `) {
 		t.Fatalf("running card missing elapsed title: %s", all)
 	}
 	last := updates[len(updates)-1]
 	if !strings.Contains(last, "final:status=done body=\"FINAL_ANSWER\"") {
 		t.Fatalf("final card lost authoritative result: %s", last)
+	}
+	// Short turns can finish before the first coalesced update; only the
+	// authoritative final footer is required to retain the full counters.
+	if !strings.Contains(last, "thinking events 2") || !strings.Contains(last, "tools 2") {
+		t.Fatalf("completed card lost actual event counters: %s", last)
 	}
 	if strings.Contains(last, "thinking=") || strings.Contains(last, "tools=") || strings.Contains(last, "intermediate") {
 		t.Fatalf("completed card retained interim activity: %s", last)
