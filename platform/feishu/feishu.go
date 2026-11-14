@@ -8704,6 +8704,8 @@ func buildRichPanel(title string, elements []map[string]any) map[string]any {
 
 const maxRichCardJSONBytes = 28000
 
+var richCardSummaryLinkRE = regexp.MustCompile(`!?\[([^\]]+)\]\([^)]+\)`)
+
 type richCardOptions struct {
 	streamingConfig map[string]any
 	countsOnly      bool
@@ -8834,6 +8836,11 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 	case core.CardStatusDone:
 		headerTemplate = "green"
 		headerTitle = "Done"
+		if countsOnly {
+			if summary := richCardAnswerSummary(markdown); summary != "" {
+				headerTitle += " · " + summary
+			}
+		}
 	case core.CardStatusError:
 		headerTemplate = "red"
 		headerTitle = "Error"
@@ -8863,6 +8870,42 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 		card["config"].(map[string]any)["streaming_config"] = options[0].streamingConfig
 	}
 	return json.Marshal(card)
+}
+
+// richCardAnswerSummary produces a short, plain-text completion title. The
+// title is also used as the Feishu conversation-list preview, so skip tables
+// and fenced code rather than displaying Markdown syntax or raw commands.
+func richCardAnswerSummary(markdown string) string {
+	const maxRunes = 28
+	inFence := false
+	for _, line := range strings.Split(markdown, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "```") || strings.HasPrefix(line, "~~~") {
+			inFence = !inFence
+			continue
+		}
+		if inFence || line == "" || strings.HasPrefix(line, "|") || strings.HasPrefix(line, "![") {
+			continue
+		}
+		line = strings.TrimLeft(line, "#> \t")
+		if strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") || strings.HasPrefix(line, "+ ") {
+			line = line[2:]
+		}
+		line = richCardSummaryLinkRE.ReplaceAllString(line, "$1")
+		line = strings.ReplaceAll(line, "**", "")
+		line = strings.ReplaceAll(line, "`", "")
+		line = strings.ReplaceAll(line, "__", "")
+		line = strings.Join(strings.Fields(line), " ")
+		if line == "" || strings.HasPrefix(line, "---") {
+			continue
+		}
+		runes := []rune(line)
+		if len(runes) > maxRunes {
+			return string(runes[:maxRunes]) + "…"
+		}
+		return line
+	}
+	return ""
 }
 
 func compactRichStepsForCardSize(steps []core.ToolStep, perLaneLimit, textLimit int) []core.ToolStep {

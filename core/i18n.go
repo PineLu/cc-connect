@@ -196,6 +196,7 @@ const (
 	MsgThinking                  MsgKey = "thinking"
 	MsgTool                      MsgKey = "tool"
 	MsgFooterToolCalls           MsgKey = "footer_tool_calls"
+	MsgFooterThinkingEvents      MsgKey = "footer_thinking_events"
 	MsgToolResult                MsgKey = "tool_result"
 	MsgToolResultFmtStatus       MsgKey = "tool_result_fmt_status"
 	MsgToolResultFmtExit         MsgKey = "tool_result_fmt_exit"
@@ -737,6 +738,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "工具 %s",
 		LangJapanese:           "ツール %s",
 		LangSpanish:            "herramientas %s",
+	},
+	MsgFooterThinkingEvents: {
+		LangEnglish:            "thinking events %s",
+		LangChinese:            "思考事件 %s",
+		LangTraditionalChinese: "思考事件 %s",
+		LangJapanese:           "思考イベント %s",
+		LangSpanish:            "eventos de razonamiento %s",
 	},
 	MsgToolResult: {
 		LangEnglish:            "📤 **%s**\n---\n%s",

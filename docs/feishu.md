@@ -346,12 +346,18 @@ rich_activity_mode = "counts_only"
 它只影响 Card 2.0 富卡片展示，不修改 Agent 会话历史、最终答案或流式补刷机制。
 在 `counts_only` 下，运行中的卡片标题附带“• 耗时 X秒/分”的计时，
 随思考/工具事件等整卡更新同步刷新；纯正文流式更新只刷新正文，不额外定时刷新标题。
+完成后的标题显示 `Done · 回答首句摘要`（从最终正文提取，移除常见 Markdown 标记并限制长度），
+以便飞书会话列表不只显示 `Done`。无可用正文摘要时仅显示 `Done`，默认 `full` 标题不变。
+思考事件计数不再依赖 `counts_only`：所有展示模式都会累计非空、非占位的 `EventThinking`，
+不显示推理内容时也可供 Footer 使用。自定义 `footer_template` 可加入
+`{{if .ThinkingEventsText}} · {{.ThinkingEventsText}}{{end}}`，或使用数字字段
+`{{.ThinkingEvents}}`；计数为 0 时字段为空，避免无意义的“思考事件 0”。
 最终回答超过飞书单卡最多 5 个 Markdown 表格时，仍按原有逻辑拆成多张 Card 2.0，
 保留后续表格的正常格式；兜底发送会将预构建的卡片 JSON 按交互卡片发送。
 
 #### 状态刷新与异常处理
 
-- **标题刷新不是定时器**：Thinking / ToolUse 等事件触发的整卡更新会重新计算标题耗时；仅正文新增时，CardKit 文本元素走约 200ms / 20 字符的事件驱动节流（不保证固定刷新间隔），正常情况下不会重绘标题。无法据此推断 Agent 是否仍在执行；卡片完成时标题恢复 `Done`，总耗时保留在底部统计。
+- **标题刷新不是定时器**：Thinking / ToolUse 等事件触发的整卡更新会重新计算标题耗时；仅正文新增时，CardKit 文本元素走约 200ms / 20 字符的事件驱动节流（不保证固定刷新间隔），正常情况下不会重绘标题。无法据此推断 Agent 是否仍在执行；卡片完成时改为 `Done · 摘要`，总耗时保留在底部统计。
 - **`NO_REPLY`**：没有创建卡片的纯静默回复不发送任何消息；如果工具或思考事件已创建可见卡片，原地更新为 `Done`，避免飞书显示“撤回了一条消息”。计数不在完成卡片中继续显示。
 - **错误**：`counts_only` 的 Error 卡片保留已输出正文并展示本地化错误；更新卡片成功时不额外发重复错误消息，更新失败时改由独立错误消息兜底。
 - **多表格与 JSON**：最终回答每 5 个 Markdown 表格一组拆成多张卡片，按原文顺序发送。已有的 `Send` / `Reply` 入口会识别合法的预构建 Card 2.0 JSON，并以交互卡片发送；如果在飞书中看到以 `{"body":...}` 开头的整段 JSON，应排查该入口是否被当作普通文本处理，而不是关闭拆卡。
@@ -360,7 +366,7 @@ rich_activity_mode = "counts_only"
 #### 2026-11-14 本地发布与验收记录
 
 - 代码：`feat/feishu-rich-counts-only@f1297958`；含配置校验、Core 可选计数渲染接口、Card 2.0 渲染与回归测试。
-- 生效范围：仅现有 `tujia-feishu-agent-claude` 项目设置 `card_mode="rich"`、`rich_activity_mode="counts_only"`；共享 cc-connect 服务重启后，其余项目（含 Hermes）的配置未修改。
+- 当时的生效范围：仅 `tujia-feishu-agent-claude` 项目设置了 `card_mode="rich"`、`rich_activity_mode="counts_only"`；后续已单独将 `tujia-feishu-hermes` ACP 项目作为试点，并轮流验证 QoderCN、CodeBuddy 的常规链路，Hermes 模型路由/旧卡片明细问题仍须独立排查。
 - 实际飞书验收：可见过程计数，运行标题显示耗时，最终卡片正常变为 Done；超过 5 个表格的回复按边界拆成多张正常交互卡片，不再显示原始 JSON。此项为本地 Fork 的验证结果，非上游正式发布。
 - 验证：相关 Core / Feishu / Config 专项回归、Race 专项、`go vet`、arm64 构建均通过；一次全量串行测试在飞书平台阶段超时，不应记录为全仓 PASS。
 - 运维：本地 launchd 服务 `com.cc-connect.service` 是多项目共享进程，替换二进制会短暂重启所有项目；上线前先备份当前二进制与 `~/.cc-connect/config.toml`，失败时恢复备份。2026-11-14 验收版备份目录为 `~/.cc-connect/backups/rich-counts-elapsed-split-20261114_000506/`；本轮未推送 Fork。

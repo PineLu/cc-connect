@@ -5790,22 +5790,25 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if isEllipsisOnly(event.Content) {
 				break
 			}
+			// Count actual incoming thinking events, independently of how this
+			// platform chooses to display (or suppress) thinking details.
+			if strings.TrimSpace(event.Content) != "" {
+				thinkingEvents++
+			}
 			if hasRichCard {
 				// When thinking messages are suppressed, skip card creation.
 				if !e.display.ThinkingMessages && !countsOnly {
 					break
 				}
-				if countsOnly {
-					if strings.TrimSpace(event.Content) != "" {
-						thinkingEvents++
+				if !countsOnly {
+					if thinking := strings.TrimSpace(truncateIf(event.Content, e.display.ThinkingMaxLen)); thinking != "" {
+						toolSteps = append(toolSteps, ToolStep{
+							Kind:    ToolStepKindThinking,
+							Name:    "Thinking",
+							Summary: thinking,
+							Done:    true,
+						})
 					}
-				} else if thinking := strings.TrimSpace(truncateIf(event.Content, e.display.ThinkingMaxLen)); thinking != "" {
-					toolSteps = append(toolSteps, ToolStep{
-						Kind:    ToolStepKindThinking,
-						Name:    "Thinking",
-						Summary: thinking,
-						Done:    true,
-					})
 				}
 				if cardMessageID == nil {
 					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, partialText, true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
@@ -6517,9 +6520,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						footerContext = fmt.Sprintf("[ctx: ~%d%%]", selfPct)
 					}
 				}
-				if status := e.buildClaudeStatusLineFooter(replyAgent, state.agentSession, workspaceDir, turnStart, toolCount); status != "" {
+				if status := e.buildClaudeStatusLineFooter(replyAgent, state.agentSession, workspaceDir, turnStart, toolCount, thinkingEvents); status != "" {
 					statusFooter = status
-				} else if footer := e.buildReplyFooter(replyAgent, state.agentSession, workspaceDir, footerContext, turnStart, toolCount); footer != "" {
+				} else if footer := e.buildReplyFooter(replyAgent, state.agentSession, workspaceDir, footerContext, turnStart, toolCount, thinkingEvents); footer != "" {
 					statusFooter = footer
 					legacyStatusFooter = footer
 				}
@@ -6616,7 +6619,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						if countsOnly && silentBody == "" {
 							silentBody = e.i18n.T(MsgEmptyResponse)
 						}
-						card := buildResolvedRichCard(CardStatusDone, "", toolSteps, silentBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir, toolCount))
+						card := buildResolvedRichCard(CardStatusDone, "", toolSteps, silentBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir, toolCount, thinkingEvents))
 						if updater, ok := p.(MessageUpdater); ok {
 							if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 								slog.Debug("rich card: failed to finalize card on silent reply", "platform", p.Name(), "error", err)
@@ -6640,7 +6643,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if splitter, ok := p.(MarkdownTableSplitter); ok {
 					parts = splitter.SplitMarkdownByTables(fullResponse, 5)
 				}
-				richStatusFooter := e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir, toolCount)
+				richStatusFooter := e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir, toolCount, thinkingEvents)
 				if e.footerTemplate != "" && statusFooter != "" {
 					// Custom templates define the entire footer, including tool count.
 					richStatusFooter = statusFooter
@@ -6989,7 +6992,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 					errBody += userMsg
 				}
-				errCard := buildResolvedRichCard(CardStatusError, "", toolSteps, errBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir, toolCount))
+				errCard := buildResolvedRichCard(CardStatusError, "", toolSteps, errBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir, toolCount, thinkingEvents))
 				if updater, ok := p.(MessageUpdater); ok {
 					if err := updater.UpdateMessage(e.ctx, cardMessageID, errCard); err != nil {
 						slog.Debug("rich card: failed to update error card", "platform", p.Name(), "error", err)
@@ -8120,13 +8123,15 @@ func (e *Engine) commandWorkDir(agent Agent, msg *Message) string {
 // contextLeft is the legacy status text (e.g. "[ctx: ~7%]" or "100% left"); it
 // is used as a fallback source for {{.Ctx}} when the session exposes no real
 // context usage.
-func (e *Engine) buildFooterTemplateData(session AgentSession, agent Agent, workspaceDir, contextLeft string, turnStart time.Time, toolCount int) footerTemplateData {
+func (e *Engine) buildFooterTemplateData(session AgentSession, agent Agent, workspaceDir, contextLeft string, turnStart time.Time, toolCount int, thinkingEvents ...int) footerTemplateData {
 	data := footerTemplateData{
-		Model:         strings.TrimSpace(replyFooterModel(session, agent)),
-		Effort:        strings.TrimSpace(replyFooterReasoningEffort(session, agent)),
-		Workdir:       replyFooterWorkDir(session, agent, workspaceDir),
-		ToolCalls:     formatFooterToolCalls(toolCount),
-		ToolCallsText: e.footerToolCallsSegment(toolCount),
+		Model:              strings.TrimSpace(replyFooterModel(session, agent)),
+		Effort:             strings.TrimSpace(replyFooterReasoningEffort(session, agent)),
+		Workdir:            replyFooterWorkDir(session, agent, workspaceDir),
+		ToolCalls:          formatFooterToolCalls(toolCount),
+		ToolCallsText:      e.footerToolCallsSegment(toolCount),
+		ThinkingEvents:     formatFooterToolCalls(footerToolCount(thinkingEvents)),
+		ThinkingEventsText: e.footerThinkingEventsSegment(footerToolCount(thinkingEvents)),
 	}
 	if !turnStart.IsZero() {
 		data.Elapsed = formatElapsed(time.Since(turnStart), false, e.i18n.currentLang())
@@ -8174,6 +8179,7 @@ func (e *Engine) buildReplyFooter(agent Agent, session AgentSession, workspaceDi
 		return ""
 	}
 	toolCount := footerToolCount(toolCounts)
+	thinkingEvents := footerThinkingEventCount(toolCounts)
 
 	// A user-supplied footer template takes precedence over the built-in legacy
 	// format: when configured, it fully defines the footer and its own {{if}}
@@ -8181,7 +8187,7 @@ func (e *Engine) buildReplyFooter(agent Agent, session AgentSession, workspaceDi
 	// falls through to the legacy format below, matching the graceful
 	// degradation used by buildClaudeStatusLineFooter.
 	if e.footerTemplate != "" {
-		if s := e.renderFooterTemplate(e.buildFooterTemplateData(session, agent, workspaceDir, contextLeft, turnStart, toolCount)); s != "" {
+		if s := e.renderFooterTemplate(e.buildFooterTemplateData(session, agent, workspaceDir, contextLeft, turnStart, toolCount, thinkingEvents)); s != "" {
 			return s
 		}
 	}
@@ -8214,6 +8220,10 @@ func (e *Engine) buildReplyFooter(agent Agent, session AgentSession, workspaceDi
 		}
 		if tools := e.footerToolCallsSegment(toolCount); tools != "" {
 			parts = append(parts, tools)
+			hasStatus = true
+		}
+		if thinking := e.footerThinkingEventsSegment(thinkingEvents); thinking != "" {
+			parts = append(parts, thinking)
 			hasStatus = true
 		}
 	}
@@ -8259,9 +8269,13 @@ func (e *Engine) composeRichStatusFooter(streaming bool, turnStart time.Time, ag
 		usage := replyFooterSessionContextUsage(session)
 		model := replyFooterModel(session, agent)
 		effort := replyFooterReasoningEffort(session, agent)
+		thinking := e.footerThinkingEventsSegment(footerThinkingEventCount(toolCounts))
 		if line := buildClaudeStatusLineFooter(model, effort, usage); line != "" {
 			if tools := e.footerToolCallsSegment(footerToolCount(toolCounts)); tools != "" {
 				line += " · " + tools
+			}
+			if thinking != "" {
+				line += " · " + thinking
 			}
 			lines = append(lines, line)
 		} else if fallback := e.replyFooterUsageText(session, agent); fallback != "" {
@@ -8277,9 +8291,21 @@ func (e *Engine) composeRichStatusFooter(streaming bool, turnStart time.Time, ag
 			if tools := e.footerToolCallsSegment(footerToolCount(toolCounts)); tools != "" {
 				parts = append(parts, tools)
 			}
+			if thinking != "" {
+				parts = append(parts, thinking)
+			}
 			lines = append(lines, strings.Join(parts, " · "))
-		} else if tools := e.footerToolCallsSegment(footerToolCount(toolCounts)); tools != "" {
-			lines = append(lines, tools)
+		} else {
+			var parts []string
+			if tools := e.footerToolCallsSegment(footerToolCount(toolCounts)); tools != "" {
+				parts = append(parts, tools)
+			}
+			if thinking != "" {
+				parts = append(parts, thinking)
+			}
+			if len(parts) > 0 {
+				lines = append(lines, strings.Join(parts, " · "))
+			}
 		}
 	}
 
@@ -8743,17 +8769,19 @@ func (e *Engine) buildClaudeStatusLineFooter(agent Agent, session AgentSession, 
 	// Template path: render via user-supplied Go template.
 	if e.footerTemplate != "" {
 		data := footerTemplateData{
-			Model:         model,
-			Effort:        effort,
-			Out:           outStr,
-			In:            inStr,
-			CW:            cwStr,
-			CR:            crStr,
-			Ctx:           ctxPct,
-			Elapsed:       elapsed,
-			Workdir:       workdir,
-			ToolCalls:     formatFooterToolCalls(footerToolCount(toolCounts)),
-			ToolCallsText: e.footerToolCallsSegment(footerToolCount(toolCounts)),
+			Model:              model,
+			Effort:             effort,
+			Out:                outStr,
+			In:                 inStr,
+			CW:                 cwStr,
+			CR:                 crStr,
+			Ctx:                ctxPct,
+			Elapsed:            elapsed,
+			Workdir:            workdir,
+			ToolCalls:          formatFooterToolCalls(footerToolCount(toolCounts)),
+			ToolCallsText:      e.footerToolCallsSegment(footerToolCount(toolCounts)),
+			ThinkingEvents:     formatFooterToolCalls(footerThinkingEventCount(toolCounts)),
+			ThinkingEventsText: e.footerThinkingEventsSegment(footerThinkingEventCount(toolCounts)),
 		}
 		if s := e.renderFooterTemplate(data); s != "" {
 			return s
@@ -8796,6 +8824,9 @@ func (e *Engine) buildClaudeStatusLineFooter(agent Agent, session AgentSession, 
 		if tools := e.footerToolCallsSegment(footerToolCount(toolCounts)); tools != "" {
 			line1Parts = append(line1Parts, tools)
 		}
+		if thinking := e.footerThinkingEventsSegment(footerThinkingEventCount(toolCounts)); thinking != "" {
+			line1Parts = append(line1Parts, thinking)
+		}
 		if elapsed != "" {
 			line1Parts = append(line1Parts, elapsed)
 		}
@@ -8822,17 +8853,19 @@ func (e *Engine) buildClaudeStatusLineFooter(agent Agent, session AgentSession, 
 // footerTemplateData holds the placeholder values available to a custom
 // footer template. All fields are pre-formatted strings ready for display.
 type footerTemplateData struct {
-	Model         string // model id (e.g. "claude-opus-4-7[1m]")
-	Effort        string // reasoning effort (e.g. "xhigh"), empty if unset
-	Out           string // output token count (e.g. "1.2k")
-	In            string // input token count
-	CW            string // cache-creation input token count
-	CR            string // cached-input token count
-	Ctx           string // context-window percentage (e.g. "4%")
-	Elapsed       string // elapsed wall-clock since turn start (e.g. "12s")
-	Workdir       string // workspace directory path
-	ToolCalls     string // number of tool requests in this turn; empty when zero
-	ToolCallsText string // localized full label and count (e.g. "tools 3"); empty when zero
+	Model              string // model id (e.g. "claude-opus-4-7[1m]")
+	Effort             string // reasoning effort (e.g. "xhigh"), empty if unset
+	Out                string // output token count (e.g. "1.2k")
+	In                 string // input token count
+	CW                 string // cache-creation input token count
+	CR                 string // cached-input token count
+	Ctx                string // context-window percentage (e.g. "4%")
+	Elapsed            string // elapsed wall-clock since turn start (e.g. "12s")
+	Workdir            string // workspace directory path
+	ToolCalls          string // number of tool requests in this turn; empty when zero
+	ToolCallsText      string // localized full label and count (e.g. "tools 3"); empty when zero
+	ThinkingEvents     string // count of nonempty EventThinking events, empty when zero
+	ThinkingEventsText string // localized count (e.g. "thinking events 3"), empty when zero
 }
 
 // Zero calls are omitted, including in optional custom footer templates.
@@ -8857,6 +8890,26 @@ func (e *Engine) footerToolCallsSegment(n int) string {
 	return i18n.Tf(MsgFooterToolCalls, count)
 }
 
+func (e *Engine) footerThinkingEventsSegment(n int) string {
+	count := formatFooterToolCalls(n)
+	if count == "" {
+		return ""
+	}
+	i18n := e.i18n
+	if i18n == nil {
+		i18n = NewI18n(LangEnglish)
+	}
+	return i18n.Tf(MsgFooterThinkingEvents, count)
+}
+
+// The second optional counter is the number of nonempty thinking events.
+func footerThinkingEventCount(counts []int) int {
+	if len(counts) < 2 {
+		return 0
+	}
+	return counts[1]
+}
+
 // Existing test callers can omit the per-turn count.
 func footerToolCount(counts []int) int {
 	if len(counts) == 0 {
@@ -8868,7 +8921,7 @@ func footerToolCount(counts []int) int {
 // defaultFooterTemplate is the built-in Go template equivalent to the
 // hard-coded footer format. It is used as a reference and could be offered
 // as a starting point for users who want to customise.
-const defaultFooterTemplate = `{{if .Model}}{{.Model}}{{end}}{{if .Effort}} · effort:{{.Effort}}{{end}}{{if .Out}} · out {{.Out}}{{end}} · in {{.In}}{{if ne .CW "0"}} cw {{.CW}}{{end}}{{if ne .CR "0"}} cr {{.CR}}{{end}}{{if .Ctx}} · ctx {{.Ctx}}{{end}}{{if .ToolCallsText}} · {{.ToolCallsText}}{{end}}{{if .Elapsed}} · {{.Elapsed}}{{end}}{{if .Workdir}}
+const defaultFooterTemplate = `{{if .Model}}{{.Model}}{{end}}{{if .Effort}} · effort:{{.Effort}}{{end}}{{if .Out}} · out {{.Out}}{{end}}{{if ne .CW "0"}} cw {{.CW}}{{end}}{{if ne .CR "0"}} cr {{.CR}}{{end}}{{if .Ctx}} · ctx {{.Ctx}}{{end}}{{if .ToolCallsText}} · {{.ToolCallsText}}{{end}}{{if .ThinkingEventsText}} · {{.ThinkingEventsText}}{{end}}{{if .Elapsed}} · {{.Elapsed}}{{end}}{{if .Workdir}}
 {{.Workdir}}{{end}}`
 
 // renderFooterTemplate parses (lazily) and executes e.footerTemplate with the
