@@ -32,6 +32,7 @@ Beta since v1.5.0 stable — 16 merged PRs focused on Feishu/Weixin reliability,
   user and bot display names match. Full details in `SYNC-GUIDE.md` §8.
 
 ### Added
+- **Feishu Card 2.0 (fork, 2026-11-14)**: add optional `display.rich_activity_mode = "counts_only"` (global or per-project, default `full`). While running, show the number of non-empty thinking events and tool calls instead of expandable reasoning/tool panels. The card header shows `<status> • 耗时 <duration>` on existing full-card updates, without a timer or additional periodic API traffic. Streaming answer text, the final answer, and the existing status footer are preserved. Documented in `docs/feishu.md` (commit `f1297958`).
 - **`footer_template`**: new per-project config option for customizing the CCD-style reply footer format using Go `text/template` syntax. Available placeholders: {{.Model}}, {{.Effort}}, {{.Out}}, {{.In}}, {{.CW}}, {{.CR}}, {{.Ctx}}, {{.Elapsed}}, {{.Workdir}}. Falls back to default format on parse error.
 - **Feishu/Lark**: configurable Card 2.0 typewriter interval, step and strategy; omitted options retain Feishu defaults (#1956).
 - **`agent_session_idle_timeout_mins`**: new per-project config option that closes an idle live agent process after a clean turn while preserving the cc-connect session and saved agent session ID. The next message starts a new agent process and resumes the same conversation. Set to `0` or leave unset to disable (#1338).
@@ -39,6 +40,7 @@ Beta since v1.5.0 stable — 16 merged PRs focused on Feishu/Weixin reliability,
 - **cloud_web platform**: 新增 self-hosted IM Gateway 作为 first-class platform 接入 (CWIP v1 协议,支持 websocket / long_poll / gateway 3 种 transport,完整 inbound/outbound + capability negotiation + graceful degradation)。 详见 docs/cloud-web.md + #1282。
 
 ### Fixed
+- **Feishu Card 2.0 counts-only finalization (fork, 2026-11-14)**: retain an already-visible activity card when the agent ends with `NO_REPLY`, rather than recalling it; a pure silent response with no card remains silent. Display the localized error in the existing Error card when possible, avoiding a duplicate standalone error message; fall back to a message if card update fails. Preserve the original maximum-five-Markdown-tables-per-card splitting: additional parts are sent as interactive Card 2.0 messages, not literal card JSON. Default `full` mode is unchanged.
 - **ACP `/stop` session corruption**: `/stop` on ACP sessions now kills the process and cleans up state (matching Claude Code behavior) instead of keeping the broken process alive.
 - **ACP model catalog**: the handshake now waits ~2.5s (`modelCatalogWarmup`) before `session/new|load`, so backends that answer with a placeholder catalog for the first seconds after launch (CodeBuddy) report the account's real models. `/model` no longer hides models such as `hy4free` and switching to them no longer fails with `unknown model ID`. Costs ~1.5s on session creation only.
 - **`/model` picker labels**: backend display names that collide are disambiguated with the raw model ID (e.g. `Hy4 · hy4free` / `Hy4 · hy4std`); previously the picker rendered two indistinguishable entries.
