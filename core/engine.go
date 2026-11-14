@@ -5550,6 +5550,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	state.mu.Lock()
 	workspaceDir := state.workspaceDir
 	replyAgent := state.agent
+	turnAgentSession := state.agentSession
 	if replyAgent == nil {
 		replyAgent = e.agent
 	}
@@ -5580,6 +5581,46 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	sp := newStreamPreview(e.streamPreview, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
 	state.mu.Unlock()
+
+	// The card handle is owned by this turn's event loop, not the shared
+	// interactive state. Finalize it here when /stop (including the card action)
+	// closes stopCh, so a newly resumed turn cannot be patched accidentally.
+	finalizeStoppedCard := func() {
+		if cardMessageID == nil || e.display.CardMode != "rich" || e.display.RichActivityMode != "counts_only" {
+			return
+		}
+		p := state.platform
+		counts, ok := p.(RichCardCountsRenderer)
+		if !ok {
+			return
+		}
+		updater, ok := p.(MessageUpdater)
+		if !ok {
+			return
+		}
+		body := partialText
+		if couldBeSilentPrefix(body) || isSilentReply(body) {
+			body = ""
+		} else if stripped, ok := stripTrailingSilent(body); ok {
+			body = stripped
+		}
+		if resolver, ok := p.(RichCardMarkdownResolver); ok && body != "" {
+			body = resolver.ResolveRichCardMarkdown(e.ctx, body, true)
+		}
+		footer := e.composeRichStatusFooter(false, turnStart, replyAgent, turnAgentSession, workspaceDir, toolCount, thinkingEvents)
+		if e.footerTemplate != "" && e.replyFooterEnabled {
+			contextText := replyFooterContextText(replyFooterSessionContextUsage(turnAgentSession), e.i18n)
+			if s := e.buildClaudeStatusLineFooter(replyAgent, turnAgentSession, workspaceDir, turnStart, toolCount, thinkingEvents); s != "" {
+				footer = s
+			} else if s := e.buildReplyFooter(replyAgent, turnAgentSession, workspaceDir, contextText, turnStart, toolCount, thinkingEvents); s != "" {
+				footer = s
+			}
+		}
+		card := counts.BuildRichCardCounts(CardStatusStopped, e.i18n.T(MsgCardStopped), thinkingEvents, toolCount, body, false, footer)
+		if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
+			slog.Warn("rich card: failed to finalize stopped turn", "platform", p.Name(), "error", err)
+		}
+	}
 
 	// Send instant confirmation reply if enabled and no streaming card is active.
 	// Streaming cards provide their own "processing" indicator, so instant reply
@@ -5619,6 +5660,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		select {
 		case <-stopCh:
 			sp.discard()
+			finalizeStoppedCard()
 			return
 		case event, ok = <-events:
 			if !ok {
@@ -5627,6 +5669,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		case err := <-pendingSend:
 			pendingSend = nil
 			if err != nil {
+				if state.isStopped() {
+					sp.discard()
+					finalizeStoppedCard()
+					return
+				}
 				slog.Error("failed to send prompt", "error", err, "session_key", sessionKey)
 				sp.discard()
 				if stopTyping != nil {
@@ -5713,6 +5760,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		if state.isStopped() {
 			sp.discard()
+			finalizeStoppedCard()
 			state.mu.Lock()
 			state.eventsNeedResync = true
 			state.mu.Unlock()
@@ -7015,6 +7063,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 
 channelClosed:
+	// /stop also closes the agent process. If its Events channel wins the
+	// select race against stopCh, this is still a deliberate cancellation;
+	// finalize the same preview rather than treating it as an unexpected exit.
+	if state.isStopped() {
+		sp.discard()
+		finalizeStoppedCard()
+		return
+	}
 	// Channel closed - process exited unexpectedly
 	slog.Warn("agent process exited", "session_key", sessionKey)
 	state.mu.Lock()

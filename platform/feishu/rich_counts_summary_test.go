@@ -53,3 +53,35 @@ func TestRichCountsCompletionTitlePreview(t *testing.T) {
 		t.Fatalf("full mode title changed unexpectedly: %q", got)
 	}
 }
+
+func TestRichCountsStoppedCardIsTerminal(t *testing.T) {
+	p := &Platform{}
+	card := p.BuildRichCardCounts(core.CardStatusStopped, "已手动终止", 1699, 3, "已生成的部分回答", false, "qodercn · 思考事件 1699 · 工具 3 · 用时 9分25秒")
+	if got := richHeader(t, card); got != "Stopped · 已手动终止" {
+		t.Fatalf("stopped card title = %q", got)
+	}
+	for _, want := range []string{"已生成的部分回答", "思考事件 1699", "工具 3", "9分25秒"} {
+		if !strings.Contains(card, want) {
+			t.Errorf("stopped card missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"collapsible_panel", "思考事件 1699  ·  工具调用 3"} {
+		if strings.Contains(card, forbidden) {
+			t.Errorf("stopped card retains transient activity %q", forbidden)
+		}
+	}
+	var payload struct {
+		Header struct {
+			Template string `json:"template"`
+		} `json:"header"`
+		Config struct {
+			Streaming bool `json:"streaming_mode"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal([]byte(card), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Config.Streaming || payload.Header.Template != "grey" {
+		t.Errorf("stopped card must be a grey, non-streaming terminal card: %+v", payload)
+	}
+}

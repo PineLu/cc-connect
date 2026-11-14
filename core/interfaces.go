@@ -805,6 +805,7 @@ const (
 	CardStatusWorking  CardStatus = "working"  // blue
 	CardStatusDone     CardStatus = "done"     // green
 	CardStatusError    CardStatus = "error"    // red
+	CardStatusStopped  CardStatus = "stopped"  // grey, cancelled by the user
 )
 
 // PreviewStatusUpdater is an optional interface for platforms that support

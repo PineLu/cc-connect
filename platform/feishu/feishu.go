@@ -8844,6 +8844,12 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 	case core.CardStatusError:
 		headerTemplate = "red"
 		headerTitle = "Error"
+	case core.CardStatusStopped:
+		headerTemplate = "grey"
+		headerTitle = "Stopped"
+		if countsOnly && len(options) > 0 && options[0].titleSuffix != "" {
+			headerTitle += " · " + options[0].titleSuffix
+		}
 	case core.CardStatusThinking, core.CardStatusWorking:
 		headerTemplate = "blue"
 		headerTitle = pickThinkingVerb()
