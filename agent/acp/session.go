@@ -127,9 +127,12 @@ type acpSessionConfig struct {
 	workDir         string
 	resumeSessionID string
 	authMethod      string
-	initialMode     string           // if non-empty, applied via session/set_mode after session/new
-	initialModel    string           // if non-empty, applied via session/set_config_option after handshake
-	callbacks       sessionCallbacks // may be nil
+	initialMode     string // if non-empty, applied via session/set_mode after session/new
+	initialModel    string // if non-empty, applied via session/set_config_option after handshake
+	// initialThoughtLevel is applied the same way as initialModel, using the
+	// `thought_level` config option that some agents publish (CodeBuddy).
+	initialThoughtLevel string
+	callbacks           sessionCallbacks // may be nil
 }
 
 func newACPSession(ctx context.Context, cfg acpSessionConfig) (*acpSession, error) {
@@ -221,6 +224,15 @@ func newACPSession(ctx context.Context, cfg acpSessionConfig) (*acpSession, erro
 		if ok := s.SetLiveModel(cfg.initialModel); !ok {
 			slog.Warn("acp: initial model could not be applied",
 				"model", cfg.initialModel,
+				"session_id", s.currentACPSessionID(),
+			)
+		}
+	}
+
+	if strings.TrimSpace(cfg.initialThoughtLevel) != "" {
+		if ok := s.SetLiveThoughtLevel(cfg.initialThoughtLevel); !ok {
+			slog.Warn("acp: initial thought level could not be applied",
+				"thought_level", cfg.initialThoughtLevel,
 				"session_id", s.currentACPSessionID(),
 			)
 		}
@@ -481,77 +493,127 @@ func (s *acpSession) absorbModes(block *acpModesBlock) {
 }
 
 type acpConfigOption struct {
-	Type         string          `json:"type"`
-	ID           string          `json:"id"`
-	Name         string          `json:"name"`
-	CurrentValue json.RawMessage `json:"currentValue"`
+	Type         string `json:"type"`
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	CurrentValue string `json:"currentValue"`
 	Options      []struct {
+		// Option values are not all string-valued on the wire (e.g. boolean
+		// toggles), so they are kept raw and coerced by acpConfigString.
 		Value       json.RawMessage `json:"value"`
 		Name        string          `json:"name"`
 		Description string          `json:"description"`
 	} `json:"options"`
 }
 
-// Config options are not all string-valued (e.g. boolean toggles). Only the
-// model selector is interpreted here, and its wire values must be strings.
+// UnmarshalJSON accepts non-string currentValue (CodeBuddy sends a boolean
+// "multitask" option) by coercing it to string form.
+func (o *acpConfigOption) UnmarshalJSON(data []byte) error {
+	type plain acpConfigOption
+	var raw struct {
+		plain
+		CurrentValue any `json:"currentValue"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*o = acpConfigOption(raw.plain)
+	switch v := raw.CurrentValue.(type) {
+	case nil:
+	case string:
+		o.CurrentValue = v
+	default:
+		o.CurrentValue = fmt.Sprint(v)
+	}
+	return nil
+}
+
+// acpConfigString coerces a raw option value to its string form. Only the
+// model selector and thought_level are interpreted by cc-connect, and their
+// wire values are strings; other types are stringified and unparsable input
+// yields "".
 func acpConfigString(raw json.RawMessage) string {
-	var value string
-	_ = json.Unmarshal(raw, &value)
-	return value
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return ""
+	}
+	switch x := v.(type) {
+	case string:
+		return x
+	case bool, json.Number:
+		return fmt.Sprint(x)
+	}
+	return ""
 }
 
 func (s *acpSession) absorbConfigOptions(options []acpConfigOption) {
 	for _, opt := range options {
-		if opt.ID != "model" {
+		switch opt.ID {
+		case "model":
+			s.absorbModelConfigOption(opt)
+		case "thought_level":
+			levels := make([]string, 0, len(opt.Options))
+			for _, o := range opt.Options {
+				if value := acpConfigString(o.Value); value != "" {
+					levels = append(levels, value)
+				}
+			}
+			if s.callbacks != nil {
+				s.callbacks.reportThoughtLevels(opt.CurrentValue, levels)
+			}
+		}
+	}
+}
+
+// absorbModelConfigOption keeps session-specific /model choices and the
+// native ACP configOptions catalog in sync. A backend advertising only
+// configOptions must not end up with an empty /model picker.
+func (s *acpSession) absorbModelConfigOption(opt acpConfigOption) {
+	currentModel := opt.CurrentValue
+	var models []core.ModelOption
+	var details []acpModelInfo
+	if opt.Options != nil {
+		models = make([]core.ModelOption, 0, len(opt.Options))
+		details = make([]acpModelInfo, 0, len(opt.Options))
+	}
+	for _, o := range opt.Options {
+		value := acpConfigString(o.Value)
+		if strings.TrimSpace(value) == "" {
 			continue
 		}
-		currentModel := acpConfigString(opt.CurrentValue)
-		var models []core.ModelOption
-		var details []acpModelInfo
-		if opt.Options != nil {
-			models = make([]core.ModelOption, 0, len(opt.Options))
-			details = make([]acpModelInfo, 0, len(opt.Options))
+		alias := o.Name
+		if alias == "" {
+			alias = value
 		}
-		for _, o := range opt.Options {
-			value := acpConfigString(o.Value)
-			if strings.TrimSpace(value) == "" {
-				continue
-			}
-			alias := o.Name
-			if alias == "" {
-				alias = value
-			}
-			models = append(models, core.ModelOption{
-				Name:  value,
-				Alias: alias,
-				Desc:  o.Description,
+		models = append(models, core.ModelOption{
+			Name:  value,
+			Alias: alias,
+			Desc:  o.Description,
+		})
+		details = append(details, acpModelInfo{
+			ID:          value,
+			Name:        alias,
+			Description: o.Description,
+		})
+	}
+	s.modelMu.Lock()
+	if opt.Options != nil {
+		s.models = details
+		s.modelConfigOption = true
+	}
+	if currentModel != "" {
+		s.currentModel = currentModel
+	}
+	s.modelMu.Unlock()
+	if s.callbacks != nil {
+		s.callbacks.reportModels(currentModel, models)
+		if r, ok := s.callbacks.(interface{ reportModelDetails(acpModelBlock) }); ok {
+			r.reportModelDetails(acpModelBlock{
+				CurrentModelID:  currentModel,
+				AvailableModels: details,
 			})
-			details = append(details, acpModelInfo{
-				ID:          value,
-				Name:        alias,
-				Description: o.Description,
-			})
-		}
-		// Keep session-specific /model choices and the native ACP
-		// configOptions catalog in sync. A backend advertising only
-		// configOptions must not end up with an empty /model picker.
-		s.modelMu.Lock()
-		if opt.Options != nil {
-			s.models = details
-			s.modelConfigOption = true
-		}
-		if currentModel != "" {
-			s.currentModel = currentModel
-		}
-		s.modelMu.Unlock()
-		if s.callbacks != nil {
-			s.callbacks.reportModels(currentModel, models)
-			if r, ok := s.callbacks.(interface{ reportModelDetails(acpModelBlock) }); ok {
-				r.reportModelDetails(acpModelBlock{
-					CurrentModelID:  currentModel,
-					AvailableModels: details,
-				})
-			}
 		}
 	}
 }
@@ -581,6 +643,37 @@ func (s *acpSession) SetLiveModel(model string) bool {
 		s.absorbConfigOptions(resp.ConfigOptions)
 	}
 	slog.Info("acp: live model applied", "model", model, "session_id", sid)
+	return true
+}
+
+// SetLiveThoughtLevel changes the reasoning effort of the active session via
+// `session/set_config_option` for agents that publish a `thought_level`
+// config option.
+func (s *acpSession) SetLiveThoughtLevel(level string) bool {
+	if !s.alive.Load() {
+		return false
+	}
+	sid := s.currentACPSessionID()
+	if sid == "" {
+		return false
+	}
+	res, err := s.tr.call(s.ctx, "session/set_config_option", map[string]any{
+		"sessionId": sid,
+		"configId":  "thought_level",
+		"value":     level,
+	})
+	if err != nil {
+		slog.Warn("acp: session/set_config_option thought_level failed",
+			"error", err, "thought_level", level)
+		return false
+	}
+	var resp struct {
+		ConfigOptions []acpConfigOption `json:"configOptions"`
+	}
+	if json.Unmarshal(res, &resp) == nil && len(resp.ConfigOptions) > 0 {
+		s.absorbConfigOptions(resp.ConfigOptions)
+	}
+	slog.Info("acp: live thought level applied", "thought_level", level, "session_id", sid)
 	return true
 }
 
@@ -779,8 +872,7 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 	s.absorbUsageUpdate(params)
 	s.maybeAbsorbConfigOptionUpdate(params)
 	sid := s.currentACPSessionID()
-	// Debug log to capture raw session/update JSON for troubleshooting vendor compatibility
-	slog.Debug("acp: session/update", "session_id", sid, "params", string(params))
+	slog.Debug("acp: session/update", "session_id", sid, "params_bytes", len(params))
 	if s.handshakeInProgress.Load() {
 		// Replay/init notifications that arrive during initialize or
 		// session/load (e.g. Hermes replaying the full history before the
@@ -1045,7 +1137,7 @@ func (s *acpSession) cacheToolCallInput(params json.RawMessage) {
 		input := summarizeACPToolInput(tc.Kind, tc.RawInput)
 		s.toolInputByID[tc.ToolCallID] = input
 		s.toolInputMu.Unlock()
-		slog.Info("acp: cached tool_call input", "toolCallId", tc.ToolCallID, "kind", tc.Kind, "input", input)
+		slog.Info("acp: cached tool_call input", "toolCallId", tc.ToolCallID, "kind", tc.Kind, "input_bytes", len(input))
 	case "tool_call_update":
 		var tc struct {
 			ToolCallID string          `json:"toolCallId"`
@@ -1062,7 +1154,7 @@ func (s *acpSession) cacheToolCallInput(params json.RawMessage) {
 		s.evictToolInputCacheIfNeededLocked()
 		s.toolInputByID[tc.ToolCallID] = input
 		s.toolInputMu.Unlock()
-		slog.Info("acp: cached tool_call_update input", "toolCallId", tc.ToolCallID, "input", input)
+		slog.Info("acp: cached tool_call_update input", "toolCallId", tc.ToolCallID, "input_bytes", len(input))
 	}
 }
 
@@ -1102,7 +1194,7 @@ func (s *acpSession) handlePermissionRequest(id json.RawMessage, params json.Raw
 		_ = s.tr.respondError(id, -32602, "invalid params")
 		return
 	}
-	slog.Debug("acp: permission request raw params", "params", string(params))
+	slog.Debug("acp: permission request", "params_bytes", len(params))
 	reqKey := jsonIDKey(id)
 	toolName := p.ToolCall.Title
 	if toolName == "" {
@@ -1152,7 +1244,7 @@ func (s *acpSession) handlePermissionRequest(id json.RawMessage, params json.Raw
 			toolInput = p.ToolCall.ToolCallID
 		}
 
-		slog.Info("acp: permission request", "request_id", reqKey, "tool", toolName, "input", toolInput)
+		slog.Info("acp: permission request", "request_id", reqKey, "tool", toolName, "input_bytes", len(toolInput))
 		s.emit(core.Event{
 			Type:         core.EventPermissionRequest,
 			RequestID:    reqKey,
@@ -1359,6 +1451,13 @@ func (s *acpSession) CancelTurn() error {
 	return s.tr.sendNotification("session/cancel", map[string]any{
 		"sessionId": sid,
 	})
+}
+
+// ACP adapters can return an apparently successful session/cancel notification
+// while the provider remains unable to accept a subsequent prompt on the same
+// transport. Close and resume from persisted history after /stop.
+func (s *acpSession) RequiresRestartAfterCancel() bool {
+	return true
 }
 
 func (s *acpSession) Alive() bool {

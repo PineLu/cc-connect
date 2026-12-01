@@ -19,10 +19,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/google/uuid"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
@@ -132,6 +134,9 @@ type replyContext struct {
 	bootstrapThread  bool
 	receiptEmoji     string // persistent reaction owned by the accepted-message callback
 	receiptMessageID string
+	// receiveIDType selects which Feishu ID space chatID belongs to:
+	// "" or "chat_id" (default), "open_id", "union_id".
+	receiveIDType string
 }
 
 type replyResult struct {
@@ -211,6 +216,8 @@ func (p *Platform) IsRetryableSendError(err error) bool {
 
 type Platform struct {
 	mu                         sync.RWMutex
+	localizer                  atomic.Pointer[core.Localizer]
+	askqLiveCheck              atomic.Pointer[core.AskQuestionLiveCheck]
 	platformName               string
 	domain                     string
 	appID                      string
@@ -228,6 +235,7 @@ type Platform struct {
 	allowP2PFrom               string // comma-separated user IDs allowed in p2p when group_only=true
 	groupReplyAll              bool
 	skipWhenMentionOthers      bool
+	groupReplyAllChats         map[string]struct{}
 	respondToAtEveryoneAndHere bool
 	shareSessionInChannel      bool
 	threadIsolation            bool
@@ -242,18 +250,22 @@ type Platform struct {
 	// ackShowSessionKey: when true (default), ack messages carry a "[session: ..]"
 	// footer; set ack_show_session_key=false to hide it.
 	ackShowSessionKey bool
+	// soloChatReplyAll admits group messages without @bot when the chat has
+	// exactly one human member and one bot (this one): there is nobody else
+	// the message could be meant for.
+	soloChatReplyAll bool
 	// noReplyToTrigger: when true, send via Create instead of Im.Message.Reply (no quote to the user's message).
-	noReplyToTrigger bool
-	resolveMentions  bool
-	client           *lark.Client
-	replayClient     *lark.Client
-	replayClientMu   sync.Mutex
-	wsClient         *larkws.Client
-	handler          core.MessageHandler
-	cardNavHandler   core.CardNavigationHandler
-	cancel           context.CancelFunc
-	dedup            *core.MessageDedup
-	botOpenID        string
+	noReplyToTrigger        bool
+	resolveMentions         bool
+	client                  *lark.Client
+	replayClient            *lark.Client
+	replayClientMu          sync.Mutex
+	handler                 core.MessageHandler
+	cardNavHandler          core.CardNavigationHandler
+	userAwareCardNavHandler core.UserAwareCardNavigationHandler
+	cancel                  context.CancelFunc
+	dedup                   *core.MessageDedup
+	botOpenID               string
 	// groupFilterDegraded is true when bot open_id discovery failed at startup
 	// (e.g. transient network/DNS/proxy outage). When true, group chat mention
 	// filtering fails closed (silently drops group messages without @bot) instead
@@ -266,21 +278,27 @@ type Platform struct {
 	groupFilterDegradedErr string
 	groupFilterRetryCancel context.CancelFunc
 	groupFilterRetryStop   chan struct{}
-	peerBots               map[string]string // app_id -> friendly alias, for quoted-reply attribution
-	mentionMap             map[string]string // agent name -> open_id (for outbound @ resolution)
-	userNameCache          sync.Map          // open_id -> display name
-	chatNameCache          sync.Map          // chat_id -> chat name
-	chatMemberCache        sync.Map          // chatID -> *chatMemberEntry
+	peerBots               map[string]string                                          // app_id -> friendly alias, for quoted-reply attribution
+	mentionMap             map[string]string                                          // agent name -> open_id (for outbound @ resolution)
+	userNameCache          sync.Map                                                   // open_id -> display name
+	chatNameCache          sync.Map                                                   // chat_id -> chat name
+	chatMemberCache        sync.Map                                                   // chatID -> *chatMemberEntry
+	soloChatCache          sync.Map                                                   // chatID -> soloChatEntry
+	soloChatInFlight       sync.Map                                                   // chatID -> struct{}; concurrent lookups fail closed
+	soloChatFetch          func(context.Context, string) (*larkim.GetChatResp, error) // optional test seam
 	recalledMu             sync.Mutex
 	recalledMsgIDs         map[string]time.Time // message_id -> recall time, short TTL race guard
 	// Webhook mode fields (for Lark international version)
-	server       *http.Server
-	port         string
-	callbackPath string
-	encryptKey   string
-	eventHandler *dispatcher.EventDispatcher
-	sharedGroup  *sharedWSGroup // non-nil when sharing WebSocket with other platforms
-	isWSPrimary  bool           // true if this platform owns the shared WebSocket connection
+	server            *http.Server
+	port              string
+	callbackPath      string
+	encryptKey        string
+	eventHandler      *dispatcher.EventDispatcher
+	sharedGroup       *sharedWSGroup // non-nil when sharing WebSocket with other platforms
+	isWSPrimary       bool           // true if this platform owns the shared WebSocket connection
+	lifecycleHandler  core.PlatformLifecycleHandler
+	lifecycleReady    bool
+	lifecycleStopping bool
 	// cardActionMessageIDs tracks the most recent card-action messageID per
 	// session key, enabling async card refreshes via the Patch API.
 	cardActionMsgMu  sync.Mutex
@@ -289,13 +307,20 @@ type Platform struct {
 	// accepted by the bot. In group chats with thread_isolation, once a thread
 	// has been engaged (the first @bot message), subsequent attachment-only
 	// messages (image/file/audio) inside the same thread are passed through
-	// without requiring another @bot mention. Value is the last-seen time so
-	// stale entries can be expired by a future TTL sweep if needed.
+	// without requiring another @bot mention. Value is the last @bot time; with
+	// attachment_wait = "mention" it doubles as the activity TTL.
 	activeThreadSessions sync.Map // sessionKey -> time.Time
 
-	// Session key strategy: empty uses legacy thread_isolation/share_session_in_channel behavior.
-	// Explicit values: "hybrid" (group thread, p2p user), "user", "thread", or "chat".
 	sessionKeyStrategy string
+	// attachment_wait (issue #2186). In "mention" mode, unmentioned
+	// attachment-only messages in an active thread are staged per
+	// (thread, sender) and released with that sender's next @bot message;
+	// attachmentWaitTTL is also the activity TTL for the thread itself.
+	// See attachment_wait.go.
+	attachmentWait    string
+	attachmentWaitTTL time.Duration
+	attachmentStageMu sync.Mutex
+	attachmentStages  map[string]*attachmentStage
 	// pendingGroupHistory keeps text/post messages that were observed in an
 	// allowed group chat without an explicit bot trigger. It is deliberately
 	// platform-local and in-memory: the next accepted agent turn consumes the
@@ -323,9 +348,14 @@ type Platform struct {
 	// message) caused the first (oldest create_time) image to be dropped by
 	// core/engine's create_time watermark (PR #1168), so only N-1 images were
 	// ever delivered to the agent (issue #1395).
-	imageBatchMu     sync.Mutex
-	imageBatch       map[string]*imageBatchEntry
-	imageBatchWindow time.Duration // quiet period before flushing a batch; 0 means use defaultImageBatchWindow
+	imageBatchMu           sync.Mutex
+	imageBatch             map[string]*imageBatchEntry
+	imageBatchWindow       time.Duration // quiet period before flushing a batch; 0 means use defaultImageBatchWindow
+	inboundCoalesceWindow  time.Duration
+	inboundDispatchMu      sync.Mutex // serialize timer delivery with immediate commands
+	inboundCoalesceMu      sync.Mutex
+	inboundCoalesce        map[string]*inboundBatch
+	inboundCoalesceStopped bool
 
 	// resourceDownloadHTTP is the bare HTTP client used to download message
 	// resources directly from Feishu with HTTP Range requests. The larkim SDK's
@@ -441,11 +471,63 @@ type richCardImageUpload struct {
 type feishuRequestFunc func(client *lark.Client, options ...larkcore.RequestOptionFunc) error
 
 func (p *Platform) SetCardNavigationHandler(h core.CardNavigationHandler) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.cardNavHandler = h
+	p.userAwareCardNavHandler = nil
+}
+
+func (p *Platform) SetUserAwareCardNavigationHandler(h core.UserAwareCardNavigationHandler) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.userAwareCardNavHandler = h
+	p.cardNavHandler = nil
 }
 
 func New(opts map[string]any) (core.Platform, error) {
 	return newPlatform("feishu", lark.FeishuBaseUrl, opts)
+}
+
+// parseGroupReplyAllChats parses the optional comma-separated chat allowlist
+// used to bypass the Feishu @mention gate for selected group chats. TOML
+// arrays are accepted as well so callers can use either a compact string or
+// an explicit list.
+func parseGroupReplyAllChats(raw any) (map[string]struct{}, error) {
+	if raw == nil {
+		return nil, nil
+	}
+
+	var values []string
+	switch typed := raw.(type) {
+	case string:
+		values = strings.Split(typed, ",")
+	case []string:
+		values = typed
+	case []any:
+		values = make([]string, 0, len(typed))
+		for i, value := range typed {
+			text, ok := value.(string)
+			if !ok {
+				return nil, fmt.Errorf("entry %d must be a string, got %T", i, value)
+			}
+			values = append(values, text)
+		}
+	default:
+		return nil, fmt.Errorf("must be a comma-separated string or string array, got %T", raw)
+	}
+
+	result := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		chatID := strings.TrimSpace(value)
+		if chatID == "" {
+			continue
+		}
+		result[chatID] = struct{}{}
+	}
+	if len(result) == 0 {
+		return nil, nil
+	}
+	return result, nil
 }
 
 func newPlatform(name, domain string, opts map[string]any) (core.Platform, error) {
@@ -486,6 +568,10 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	allowP2PFrom, _ := opts["allow_p2p_from"].(string)
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
 	skipWhenMentionOthers, _ := opts["skip_when_mention_others"].(bool)
+	groupReplyAllChats, err := parseGroupReplyAllChats(opts["group_reply_all_chats"])
+	if err != nil {
+		return nil, fmt.Errorf("%s: invalid group_reply_all_chats: %w", name, err)
+	}
 	// require_mention = false is equivalent to group_reply_all = true:
 	// both mean "respond to all group messages without needing an @mention".
 	if v, ok := opts["require_mention"].(bool); ok && !v {
@@ -503,6 +589,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	if v, ok := opts["ack_show_session_key"].(bool); ok {
 		ackShowSessionKey = v
 	}
+	soloChatReplyAll, _ := opts["solo_chat_reply_all"].(bool)
 	resolveMentionsOpt, _ := opts["resolve_mentions"].(bool)
 	noReplyToTrigger := false
 	if v, ok := opts["reply_to_trigger"].(bool); ok && !v {
@@ -600,12 +687,29 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	if raw, ok := opts["image_batch_window_ms"]; ok {
 		ms, err := coerceMilliseconds(raw)
 		if err != nil {
-			return nil, fmt.Errorf("%s: invalid image_batch_window_ms %v: %w", name, raw, err)
+			return nil, fmt.Errorf("%s: invalid image_batch_window_ms: %w", name, err)
 		}
 		if ms < 0 {
 			return nil, fmt.Errorf("%s: image_batch_window_ms must be >= 0, got %d", name, ms)
 		}
 		imageBatchWindow = time.Duration(ms) * time.Millisecond
+	}
+
+	attachmentWait, attachmentWaitTTL, err := parseAttachmentWaitOptions(name, opts)
+	if err != nil {
+		return nil, err
+	}
+	if attachmentWait != attachmentWaitOff && !threadIsolation {
+		slog.Warn(name + ": attachment_wait only applies with thread_isolation = true; ignoring")
+	}
+
+	inboundCoalesceWindow := time.Duration(0)
+	if raw, ok := opts["inbound_coalesce_window_ms"]; ok {
+		ms, err := coerceMilliseconds(raw)
+		if err != nil || ms < 0 || ms > 60000 {
+			return nil, fmt.Errorf("%s: inbound_coalesce_window_ms must be an integer from 0 to 60000", name)
+		}
+		inboundCoalesceWindow = time.Duration(ms) * time.Millisecond
 	}
 
 	// resource_chunk_size_bytes: byte size for each Range request when chunked-
@@ -616,7 +720,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	if raw, ok := opts["resource_chunk_size_bytes"]; ok {
 		n, err := coerceMilliseconds(raw)
 		if err != nil {
-			return nil, fmt.Errorf("%s: invalid resource_chunk_size_bytes %v: %w", name, raw, err)
+			return nil, fmt.Errorf("%s: invalid resource_chunk_size_bytes: %w", name, err)
 		}
 		if n > 0 {
 			resourceChunkSize = n
@@ -662,6 +766,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		allowP2PFrom:               allowP2PFrom,
 		groupReplyAll:              groupReplyAll,
 		skipWhenMentionOthers:      skipWhenMentionOthers,
+		groupReplyAllChats:         groupReplyAllChats,
 		respondToAtEveryoneAndHere: respondToAtEveryoneAndHere,
 		shareSessionInChannel:      shareSessionInChannel,
 		threadIsolation:            threadIsolation,
@@ -669,6 +774,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		echoQuotedInThread:         echoQuotedInThread,
 		groupChatHistoryShare:      groupChatHistoryShare,
 		ackShowSessionKey:          ackShowSessionKey,
+		soloChatReplyAll:           soloChatReplyAll,
 		resolveMentions:            resolveMentionsOpt,
 		noReplyToTrigger:           noReplyToTrigger,
 		sessionKeyStrategy:         sessionKeyStrategy,
@@ -682,6 +788,9 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		mentionMap:                 mentionMap,
 		imageBatch:                 make(map[string]*imageBatchEntry),
 		imageBatchWindow:           imageBatchWindow,
+		inboundCoalesceWindow:      inboundCoalesceWindow,
+		attachmentWait:             attachmentWait,
+		attachmentWaitTTL:          attachmentWaitTTL,
 		resourceDownloadHTTP:       &http.Client{Timeout: 60 * time.Second},
 		resourceChunkSize:          resourceChunkSize,
 		resourceMaxBytes:           defaultResourceMaxBytes,
@@ -706,6 +815,21 @@ func (p *Platform) MaxFinalReplyRunes() int { return 6000 }
 func (p *Platform) ProgressStyle() string { return p.progressStyle }
 
 func (p *Platform) SupportsProgressCardPayload() bool { return true }
+
+// ProgressUpdateInterval limits card edits so a burst of tool events does not
+// exhaust Feishu PATCH capacity or turn a transient timeout into fallback spam.
+func (p *Platform) ProgressUpdateInterval() time.Duration { return 1500 * time.Millisecond }
+
+// groupReplyAllForChat reports whether an unmentioned message from chatID
+// should bypass the local @mention gate. A non-empty per-chat list takes
+// precedence over the legacy platform-wide group_reply_all switch.
+func (p *Platform) groupReplyAllForChat(chatID string) bool {
+	if len(p.groupReplyAllChats) > 0 {
+		_, ok := p.groupReplyAllChats[strings.TrimSpace(chatID)]
+		return ok
+	}
+	return p.groupReplyAll
+}
 
 func (p *Platform) tag() string { return p.platformName }
 
@@ -744,9 +868,48 @@ func (p *Platform) KeepPreviewOnFinish() bool {
 	return p.useInteractiveCard
 }
 
+func (p *Platform) SetLifecycleHandler(h core.PlatformLifecycleHandler) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lifecycleHandler = h
+}
+
+func (p *Platform) notifyUnavailable(err error) {
+	p.mu.Lock()
+	if p.lifecycleStopping || !p.lifecycleReady {
+		p.mu.Unlock()
+		return
+	}
+	p.lifecycleReady = false
+	handler := p.lifecycleHandler
+	p.mu.Unlock()
+	if handler != nil {
+		handler.OnPlatformUnavailable(p, err)
+	}
+}
+
+func (p *Platform) notifyReady() {
+	p.mu.Lock()
+	if p.lifecycleStopping || p.lifecycleReady {
+		p.mu.Unlock()
+		return
+	}
+	p.lifecycleReady = true
+	handler := p.lifecycleHandler
+	p.mu.Unlock()
+	if handler != nil {
+		handler.OnPlatformReady(p)
+	}
+}
+
 func (p *Platform) Start(handler core.MessageHandler) error {
+	p.inboundCoalesceMu.Lock()
+	p.inboundCoalesceStopped = false
+	p.inboundCoalesceMu.Unlock()
 	p.mu.Lock()
 	p.handler = handler
+	p.lifecycleStopping = false
+	p.lifecycleReady = false
 	p.mu.Unlock()
 
 	// In webhook mode (private/self-hosted Feishu/Lark), startup must not depend
@@ -789,6 +952,7 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	// Secondary platforms skip connection creation — the primary's connection
 	// fans out events to all platforms in the shared group.
 	if !isPrimary {
+		group.syncLifecycle(p)
 		return nil
 	}
 
@@ -856,7 +1020,12 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	}
 
 	if p.shouldUseWebhookMode() {
-		return p.startWebhookMode()
+		if err := p.startWebhookMode(); err != nil {
+			unregisterSharedWS(p)
+			p.stopGroupFilterSupervisor()
+			return err
+		}
+		return nil
 	}
 
 	return p.startWebSocketMode()
@@ -872,24 +1041,78 @@ func (p *Platform) startWebSocketMode() error {
 		larkws.WithEventHandler(p.eventHandler),
 		larkws.WithLogLevel(larkcore.LogLevelInfo),
 		larkws.WithLogger(&sanitizingLogger{inner: larkcore.NewEventLogger()}),
+		// Use SDK-provided lifecycle callbacks to track connection state.
+		// These fire on actual WebSocket state transitions, solving the
+		// silent-disconnect problem where the SDK reconnects internally
+		// but the engine has no visibility into the state change.
+		larkws.WithOnReady(func() {
+			slog.Info(p.tag() + ": websocket connected, platform ready")
+			p.sharedGroup.setLifecycle(true, nil)
+		}),
+		larkws.WithOnDisconnected(func() {
+			slog.Warn(p.tag() + ": websocket disconnected")
+			p.sharedGroup.setLifecycle(false, fmt.Errorf("feishu: websocket disconnected"))
+		}),
+		larkws.WithOnReconnecting(func() {
+			slog.Warn(p.tag() + ": websocket reconnecting")
+			p.sharedGroup.setLifecycle(false, fmt.Errorf("feishu: websocket reconnecting"))
+		}),
+		larkws.WithOnReconnected(func() {
+			slog.Info(p.tag() + ": websocket reconnected, platform ready")
+			p.sharedGroup.setLifecycle(true, nil)
+		}),
+		larkws.WithOnError(func(err error) {
+			slog.Error(p.tag()+": websocket error", "error", err)
+			p.sharedGroup.setLifecycle(false, err)
+		}),
 	}
 	if p.domain != lark.FeishuBaseUrl {
 		wsOpts = append(wsOpts, larkws.WithDomain(p.domain))
 	}
-	p.wsClient = larkws.NewClient(p.appID, p.appSecret, wsOpts...)
-
 	ctx, cancel := context.WithCancel(context.Background())
 	p.mu.Lock()
 	p.cancel = cancel
 	p.mu.Unlock()
 
-	go func() {
-		if err := p.wsClient.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			slog.Error(p.tag()+": websocket error", "error", err)
-		}
-	}()
+	go p.runWebSocket(ctx, wsOpts)
 
 	return nil
+}
+
+// runWebSocket owns SDK clients across terminal reconnect failures. The SDK
+// handles ordinary reconnects, but a finite server-provided retry budget can
+// end Start after a temporary outage. A connected SDK client cannot be reused
+// once Start returns, so each recovery attempt needs a fresh client.
+func (p *Platform) runWebSocket(ctx context.Context, opts []larkws.ClientOption) {
+	backoff := time.Second
+	const maxBackoff = 30 * time.Second
+	for ctx.Err() == nil {
+		started := time.Now()
+		client := larkws.NewClient(p.appID, p.appSecret, opts...)
+		err := client.Start(ctx)
+		if ctx.Err() != nil || err == nil {
+			return
+		}
+		p.sharedGroup.setLifecycle(false, err)
+		var clientErr *larkws.ClientError
+		if errors.As(err, &clientErr) {
+			// Invalid credentials/configuration still require operator action.
+			slog.Error(p.tag()+": websocket fatal error, platform unavailable", "error", err)
+			return
+		}
+		if time.Since(started) >= maxBackoff {
+			backoff = time.Second
+		}
+		slog.Warn(p.tag()+": websocket client stopped, restarting", "error", err, "backoff", backoff)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff = min(backoff*2, maxBackoff)
+	}
 }
 
 // startWebhookMode starts the HTTP webhook server mode (for Lark international version)
@@ -907,13 +1130,18 @@ func (p *Platform) startWebhookMode() error {
 	p.cancel = cancel
 	p.mu.Unlock()
 
+	listener, err := net.Listen("tcp", p.server.Addr)
+	if err != nil {
+		return fmt.Errorf("feishu: webhook listen: %w", err)
+	}
+	p.sharedGroup.setLifecycle(true, nil)
 	go func() {
 		slog.Info(p.tag()+": webhook server listening", "port", p.port, "path", p.callbackPath)
-		if err := p.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := p.server.Serve(listener); err != nil && err != http.ErrServerClosed {
 			slog.Error(p.tag()+": webhook server error", "error", err)
+			p.sharedGroup.setLifecycle(false, err)
 		}
 	}()
-
 	return nil
 }
 
@@ -1015,7 +1243,43 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 	if chatID == "" {
 		chatID = userID
 	}
+	// Delete-mode actions carry state for the card's specific session. Do
+	// not guess the owner from the clicker if a legacy/form callback lacks
+	// the embedded session key: another group member could otherwise mutate
+	// a different session, and explicit user/thread key strategies break.
+	if strings.HasPrefix(actionVal, "act:/delete-mode") {
+		key, _ := event.Event.Action.Value["session_key"].(string)
+		if key == "" {
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{
+					Type:    "warning",
+					Content: "此卡片已过期，请重新打开会话管理 / Card expired; reopen session management",
+				},
+			}, nil
+		}
+	}
 	sessionKey := p.sessionKeyFromCardAction(chatID, userID, event.Event.Action.Value)
+	// A button may carry a session key from the card's original sender.
+	// Never let a click on one chat/platform dispatch into another chat's
+	// session, even when the clicker is allowed to use this bot elsewhere.
+	if !cardActionSessionMatchesContext(sessionKey, p.tag(), chatID) {
+		slog.Warn(p.tag() + ": card action session does not match callback chat")
+		return nil, nil
+	}
+	// Personal session actions (permissions, prompts, commands, model changes,
+	// and session management) belong to the session owner. Safe help navigation
+	// is shareable; project-wide provider/dir controls may be used by another
+	// clicker ONLY through the user-aware handler, which checks their actual
+	// role and admin privileges rather than the card creator's identity.
+	// Legacy handlers cannot make that distinction and are not eligible.
+	if owner, hasOwner := requesterFromSessionKey(sessionKey); hasOwner && owner != userID {
+		p.mu.RLock()
+		hasUserAwareNav := p.userAwareCardNavHandler != nil
+		p.mu.RUnlock()
+		if !cardActionMayCrossUser(actionVal, hasUserAwareNav) {
+			return rejectNonRequester(sessionKey, userID, p.localize(core.MsgCardRequesterOnly, requesterOnlyFallback)), nil
+		}
+	}
 
 	// nav: / act: — synchronous card update
 	if strings.HasPrefix(actionVal, "nav:") || strings.HasPrefix(actionVal, "act:") {
@@ -1037,10 +1301,16 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 				},
 			}, nil
 		}
-		if p.cardNavHandler != nil {
+		p.mu.RLock()
+		nav, userAwareNav := p.cardNavHandler, p.userAwareCardNavHandler
+		p.mu.RUnlock()
+		if h := userAwareNav; h != nil {
+			nav = func(action, key string) *core.Card { return h(action, key, userID) }
+		}
+		if nav != nil {
 			done := make(chan *core.Card, 1)
 			go func() {
-				done <- p.cardNavHandler(actionVal, sessionKey)
+				done <- nav(actionVal, sessionKey)
 			}()
 
 			select {
@@ -1125,6 +1395,17 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 
 	// askq: — AskUserQuestion option selected, forward as user message
 	if strings.HasPrefix(actionVal, "askq:") {
+		// A click on a question that was already answered (e.g. by text) is
+		// dropped by the engine; do not render it as the chosen answer (#2302).
+		if c := p.askqLiveCheck.Load(); c != nil && *c != nil && !(*c)(sessionKey, actionVal) {
+			slog.Info(p.tag()+": stale ask-question click, card left unchanged", "session", sessionKey, "action", actionVal)
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{
+					Type:    "info",
+					Content: p.localize(core.MsgAskQuestionStale, askqStaleFallback),
+				},
+			}, nil
+		}
 		rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey}
 		p.dispatchCardActionMessage(chatID, &core.Message{
 			SessionKey: sessionKey,
@@ -1132,6 +1413,9 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 			UserID:     userID,
 			Content:    actionVal,
 			ReplyCtx:   rctx,
+			// The callback response below replaces this card with the
+			// rendered answer, so the engine must not echo it as text.
+			CardAnswerRendered: true,
 		})
 
 		answerLabel, _ := event.Event.Action.Value["askq_label"].(string)
@@ -1408,15 +1692,29 @@ func isMessageWithdrawnError(err error) bool {
 // Like the message path (dispatchMessageWithHistory), the goroutine has no
 // recover. The callback has already been answered when it runs, so Feishu will
 // not redeliver the action.
+//
+// Card callbacks bypass inbound coalescing (see dispatchControlMessage): core
+// matches them by exact content, so they must reach it unmodified.
 func (p *Platform) dispatchCardActionMessage(chatID string, msg *core.Message) {
 	go func() {
 		msg.UserName = p.resolveUserName(msg.UserID)
 		msg.ChatName = p.resolveChatName(chatID)
-		p.dispatchCoreMessage(msg)
+		p.dispatchControlMessage(msg)
 	}()
 }
 
 func (p *Platform) dispatchCoreMessage(msg *core.Message) {
+	if p.inboundCoalesceWindow > 0 && msg != nil {
+		p.inboundDispatchMu.Lock()
+		defer p.inboundDispatchMu.Unlock()
+		p.populateWorkspaceChannelKeys(msg)
+		p.coalesceInboundMessage(msg)
+		return
+	}
+	p.deliverCoreMessage(msg)
+}
+
+func (p *Platform) deliverCoreMessage(msg *core.Message) {
 	h := p.getHandler()
 	if msg == nil || h == nil {
 		return
@@ -1934,7 +2232,7 @@ func (p *Platform) groupHistoryScope(msg *larkim.EventMessage, chatID string) st
 		return ""
 	}
 	if p.threadIsolation && msg != nil && stringValue(msg.ChatType) == "group" {
-		if rootID := stringValue(msg.RootId); rootID != "" {
+		if rootID := threadRootID(msg); rootID != "" {
 			return "thread:" + chatID + ":" + rootID
 		}
 	}
@@ -2195,6 +2493,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	if msg.ChatType != nil {
 		chatType = *msg.ChatType
 	}
+	groupReplyAllForChat := p.groupReplyAllForChat(chatID)
 	mentionCount := len(msg.Mentions)
 	slog.Debug(p.tag()+": inbound message",
 		"message_id", messageID,
@@ -2204,8 +2503,9 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		"thread_id", stringValue(msg.ThreadId),
 		"parent_id", stringValue(msg.ParentId),
 		"mentions", mentionCount,
-		"group_reply_all", p.groupReplyAll,
 		"skip_when_mention_others", p.skipWhenMentionOthers,
+		"group_reply_all", groupReplyAllForChat,
+		"group_reply_all_chats", len(p.groupReplyAllChats),
 		"thread_isolation", p.threadIsolation,
 	)
 
@@ -2216,12 +2516,25 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	filterActive := botOpenID != "" || p.IsGroupFilterDegraded()
 	botMentioned := botOpenID != "" && isBotMentioned(msg.Mentions, botOpenID)
 	atEveryone := p.respondToAtEveryoneAndHere && msg.Content != nil && strings.Contains(*msg.Content, "@_all")
+	holdScoped := p.threadIsolation && isThreadSessionKey(sessionKey) && p.attachmentWaitMentionEnabled()
+	legacyThreadAttachment := chatType == "group" && !groupReplyAllForChat && filterActive &&
+		!botMentioned && !atEveryone && p.threadIsolation && isAttachmentMsgType(msgType) &&
+		p.isActiveThreadSession(sessionKey)
+	// In a chat of one person and this bot every message is addressed to the
+	// bot, so it needs no @ -- unless it @-mentions somebody else, which says
+	// it is meant for them. Only asked when the mention filter would
+	// otherwise drop the message, and never while the filter is degraded.
+	soloChat := chatType == "group" && p.soloChatReplyAll && !groupReplyAllForChat && botOpenID != "" &&
+		!botMentioned && !atEveryone && len(msg.Mentions) == 0 && !legacyThreadAttachment &&
+		(!holdScoped || !canStageAttachment(msgType)) &&
+		core.AllowList(p.allowFrom, userID) && core.AllowList(p.allowChat, chatID) && p.isSoloChat(chatID)
+	triggered := botMentioned || atEveryone || soloChat
 
 	// When group_reply_all is enabled, optionally let another bot own messages
 	// that explicitly mention someone else. An empty botOpenID is deliberately
 	// fail-closed here: enabling this option while bot discovery is unavailable
 	// drops all mentioned group messages rather than letting this bot compete.
-	if shouldSkipMentionedOthers(chatType, p.groupReplyAll, p.skipWhenMentionOthers, len(msg.Mentions), botMentioned) {
+	if shouldSkipMentionedOthers(chatType, groupReplyAllForChat, p.skipWhenMentionOthers, len(msg.Mentions), botMentioned) {
 		slog.Debug(p.tag()+": skipping group message that mentions others only",
 			"chat_id", chatID, "message_id", messageID)
 		return nil
@@ -2232,8 +2545,8 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// existing mention filter and before allow_from: the chat controls whether
 	// cc-connect may observe the conversation, while allow_from controls who may
 	// trigger an agent turn.
-	if p.groupChatHistoryShare && chatType == "group" && !p.groupReplyAll && botOpenID != "" &&
-		!botMentioned && !atEveryone && isGroupHistoryMessageType(msgType) {
+	if p.groupChatHistoryShare && chatType == "group" && !groupReplyAllForChat && botOpenID != "" &&
+		!triggered && isGroupHistoryMessageType(msgType) {
 		if !core.AllowList(p.allowChat, chatID) {
 			slog.Debug(p.tag()+": group history ignored for unauthorized chat", "chat_id", chatID)
 			return nil
@@ -2251,7 +2564,8 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// rest of the process lifetime. We now consult both flags: when
 	// the filter is degraded we fail closed (drop the message) and
 	// emit a periodic warning, instead of failing open.
-	if chatType == "group" && !p.groupReplyAll && filterActive {
+	stageAttachmentOnly := false
+	if chatType == "group" && !groupReplyAllForChat && filterActive {
 		if !botMentioned {
 			switch {
 			// Feishu @all sends {"text":"@_all"} with 0 mentions.
@@ -2262,15 +2576,22 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 			// through without re-mentioning the bot. Plain text and rich-text
 			// posts still require an explicit @bot to avoid pulling in
 			// unrelated chatter.
-			case p.threadIsolation && isAttachmentMsgType(msgType) && p.isActiveThreadSession(sessionKey):
+			//
+			// With attachment_wait = "mention" (#2186) the attachment is
+			// staged instead, and handed over with the sender's next @bot
+			// message in this thread.
+			case legacyThreadAttachment:
+				stageAttachmentOnly = p.attachmentWaitMentionEnabled() && canStageAttachment(msgType)
 				slog.Debug(p.tag()+": passing attachment through active thread without mention",
-					"chat_id", chatID, "session_key", sessionKey, "msg_type", msgType, "message_id", messageID)
+					"chat_id", chatID, "session_key", sessionKey, "msg_type", msgType, "message_id", messageID,
+					"staged", stageAttachmentOnly)
 			// Allow interactive (card) messages through without @bot mention
 			// Card messages are typically alerts/notifications that should be processed.
 			// Set card_requires_mention=true to also require an @mention for cards.
 			case msgType == "interactive" && !p.cardRequiresMention:
 				slog.Debug(p.tag()+": passing interactive card message without mention",
 					"chat_id", chatID, "msg_type", msgType, "message_id", messageID)
+			case soloChat:
 			default:
 				if p.IsGroupFilterDegraded() && botOpenID == "" {
 					// Fail closed: drop the message. Use WARN (not
@@ -2316,7 +2637,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		return nil
 	}
 
-	if msg.Content == nil && msgType != "merge_forward" {
+	if msg.Content == nil && msgType != "merge_forward" && msgType != "interactive" {
 		slog.Debug(p.tag()+": message content is nil", "message_id", messageID, "type", msgType)
 		return nil
 	}
@@ -2329,9 +2650,24 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	mentions := msg.Mentions
 	parentID := stringValue(msg.ParentId)
 
+	if stageAttachmentOnly {
+		p.stageAttachment(sessionKey, userID, stagedAttachment{messageID: messageID, msgType: msgType, content: content})
+		return nil
+	}
+	var staged []stagedAttachment
+	if p.attachmentWaitMentionEnabled() && chatType == "group" && botMentioned &&
+		p.threadIsolation && isThreadSessionKey(sessionKey) {
+		switch cmd := p.mentionedCommand(msgType, content, mentions); {
+		case cmd == "/new":
+			p.clearStagedAttachments(sessionKey, userID)
+		case cmd == "" && (msgType == "text" || msgType == "post"):
+			staged = p.takeStagedAttachments(sessionKey, userID)
+		}
+	}
+
 	rctx := p.makeReplyContext(msg, messageID, chatID, sessionKey)
 	var groupHistoryCtx groupHistoryContext
-	if p.groupChatHistoryShare && chatType == "group" && !p.groupReplyAll && botOpenID != "" && (botMentioned || atEveryone) {
+	if p.groupChatHistoryShare && chatType == "group" && !groupReplyAllForChat && botOpenID != "" && triggered {
 		scope := p.groupHistoryScope(msg, chatID)
 		if p.isGroupHistoryNewCommand(msgType, content, mentions) {
 			p.resetGroupHistory(scope)
@@ -2349,7 +2685,11 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// in the same thread can pass through without re-mentioning the bot. When
 	// this is the first accepted message in an existing thread, remember that
 	// dispatch must bootstrap the agent context from the parent/root message.
-	rctx.bootstrapThread = p.markThreadSessionActive(sessionKey)
+	if soloChat && holdScoped {
+		rctx.bootstrapThread = p.claimThreadQuoteBootstrap(sessionKey)
+	} else {
+		rctx.bootstrapThread = p.markThreadSessionActive(sessionKey)
+	}
 	if rctx.bootstrapThread && parentID == "" {
 		parentID = stringValue(msg.RootId)
 	}
@@ -2358,7 +2698,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// blocked by IO-heavy operations (image/audio download, handler HTTP calls).
 	// The dedup and old-message checks above remain synchronous to guarantee
 	// correctness before spawning the goroutine.
-	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryCtx)
+	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryCtx, staged)
 
 	return nil
 }
@@ -2380,10 +2720,10 @@ func (p *Platform) replyUnauthorizedAccess(ctx context.Context, rctx replyContex
 // handler invocation. It runs in its own goroutine so that onMessage returns
 // quickly and does not block the SDK event loop.
 func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string, mentions []*larkim.MentionEvent, messageID, sessionKey, userID, chatID string, rctx replyContext, parentID string, createTimeMs int64) {
-	p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryContext{})
+	p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryContext{}, nil)
 }
 
-func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, content string, mentions []*larkim.MentionEvent, messageID, sessionKey, userID, chatID string, rctx replyContext, parentID string, createTimeMs int64, groupHistoryCtx groupHistoryContext) {
+func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, content string, mentions []*larkim.MentionEvent, messageID, sessionKey, userID, chatID string, rctx replyContext, parentID string, createTimeMs int64, groupHistoryCtx groupHistoryContext, staged []stagedAttachment) {
 	if p.isMessageRecalled(messageID) {
 		slog.Debug(p.tag()+": recalled message ignored in async dispatch", "message_id", messageID)
 		return
@@ -2409,6 +2749,18 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		quoted = p.fetchQuotedMessage(ctx, parentID)
 	}
 	historyText := p.formatGroupHistory(groupHistoryCtx)
+	// Attachments staged by attachment_wait = "mention" (#2186), released by
+	// this @bot message. Only text and post messages ever carry them.
+	stagedImages, stagedFiles, stagedNotes := p.downloadStagedAttachments(ctx, staged)
+	if len(staged) > 0 {
+		slog.Info(p.tag()+": releasing staged attachments with @bot message",
+			"session_key", sessionKey, "message_id", messageID,
+			"images", len(stagedImages), "files", len(stagedFiles))
+	}
+	quotedExtra := quoted.text
+	if len(stagedNotes) > 0 {
+		quotedExtra = joinFeishuExtraContent(quotedExtra, strings.Join(stagedNotes, "\n"))
+	}
 	dispatchCore := func(msg *core.Message) {
 		if historyText != "" {
 			msg.ExtraContent = joinFeishuExtraContent(historyText, msg.ExtraContent)
@@ -2435,7 +2787,8 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		// zero file-resource API calls.
 		approvedFileMetas := p.filterQuotedFilesForUser(quoted.files, mentions, userID)
 		quotedFiles := p.downloadQuotedFiles(ctx, approvedFileMetas)
-		if text == "" && historyText == "" && quoted.text == "" && len(quoted.images) == 0 && len(quotedFiles) == 0 {
+		if text == "" && historyText == "" && quoted.text == "" && len(quoted.images) == 0 && len(quotedFiles) == 0 &&
+			len(stagedImages) == 0 && len(stagedFiles) == 0 {
 			slog.Debug(p.tag()+": dropping empty text after mention stripping",
 				"message_id", messageID,
 				"raw_text_len", len(textBody.Text),
@@ -2451,7 +2804,8 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			SessionKey: sessionKey, Platform: p.platformName,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
-			Content: text, ExtraContent: quoted.text, Images: quoted.images, Files: quotedFiles, ReplyCtx: rctx,
+			Content: text, ExtraContent: quotedExtra,
+			Images: append(quoted.images, stagedImages...), Files: append(quotedFiles, stagedFiles...), ReplyCtx: rctx,
 			UserMessageTimeMs: createTimeMs,
 		})
 
@@ -2554,6 +2908,8 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		// Running stripMentions again on rendered names can delete a
 		// different person's mention when both share the bot's display name.
 		text := strings.TrimSpace(strings.Join(textParts, "\n"))
+		images = append(images, stagedImages...)
+		files = append(files, stagedFiles...)
 		if text == "" && historyText == "" && len(images) == 0 && len(files) == 0 && quoted.text == "" && len(quoted.images) == 0 {
 			return
 		}
@@ -2563,7 +2919,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			SessionKey: sessionKey, Platform: p.platformName,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
-			Content: text, ExtraContent: quoted.text, Images: append(quoted.images, images...), Files: files,
+			Content: text, ExtraContent: quotedExtra, Images: append(quoted.images, images...), Files: files,
 			ReplyCtx:          rctx,
 			UserMessageTimeMs: createTimeMs,
 		})
@@ -2713,28 +3069,35 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			UserMessageTimeMs: createTimeMs,
 		})
 
-	case "system":
-		// System messages are generated by Feishu (member joined, etc.), not
-		// written by the user, so they must not start an agent turn.
-		slog.Debug(p.tag()+": ignoring unsupported message type", "type", msgType)
-
 	case "interactive":
+		const upgradeNotice = "请升级至最新版本客户端，以查看内容"
 		text := extractInteractiveCardText(content)
-		if text == "" || text == "[interactive card]" {
-			text = "[卡片消息]"
+		if text == "[interactive card]" || strings.Contains(text, upgradeNotice) {
+			cardCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			card := p.fetchSingleMessage(cardCtx, messageID)
+			cancel()
+			if card != nil && card.text != "[interactive card]" {
+				text = card.text
+			}
 		}
-		slog.Debug(p.tag()+": extracted card text",
-			"message_id", messageID,
-			"text_len", len(text),
-			"text_preview", text[:min(100, len(text))],
-		)
-		p.dispatchCoreMessage(&core.Message{
+		text = strings.TrimSpace(strings.ReplaceAll(text, upgradeNotice, ""))
+		if text == "" || text == "[interactive card]" {
+			slog.Debug(p.tag()+": interactive card has no readable text", "message_id", messageID)
+			return
+		}
+		p.flushImageBatchForSession(sessionKey)
+		dispatchCore(&core.Message{
 			SessionKey: sessionKey, Platform: p.platformName,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
-			Content: text, ExtraContent: quoted.text, ReplyCtx: rctx,
+			Content: "[interactive card]\n" + text, ExtraContent: quoted.text, Images: quoted.images, ReplyCtx: rctx,
 			UserMessageTimeMs: createTimeMs,
 		})
+
+	case "system":
+		// system messages are generated by Feishu (member joined, …), not
+		// written by the user, so they must not start an agent turn.
+		slog.Debug(p.tag()+": ignoring unsupported message type", "type", msgType)
 
 	default:
 		// video_chat, share_chat, share_user, location, calendar shares,
@@ -2861,6 +3224,88 @@ func (p *Platform) resolveChatName(chatID string) string {
 	return name
 }
 
+// soloChatCacheTTL bounds how long a membership change goes unnoticed: once
+// membership changes in either direction, the cached decision can stay stale
+// for this window (including joins, departures, or a second bot).
+const soloChatCacheTTL = 30 * time.Second
+
+// Keep failures fail-closed without retrying on every incoming message.
+const soloChatFailureTTL = 5 * time.Second
+
+type soloChatEntry struct {
+	failed    bool
+	solo      bool
+	fetchedAt time.Time
+}
+
+// isSoloChat reports whether the chat's members are exactly one person and
+// one bot. Failed and concurrent lookups answer false. A short failure
+// cooldown avoids repeated API calls during outages. Cache misses still run
+// synchronously (up to 5s); preserving event/history order avoids a broad
+// dispatcher refactor. Successful membership results retain the 30s TTL.
+func (p *Platform) isSoloChat(chatID string) bool {
+	if chatID == "" || (p.client == nil && p.soloChatFetch == nil) {
+		return false
+	}
+	cachedResult := func() (bool, bool) {
+		if cached, ok := p.soloChatCache.Load(chatID); ok {
+			entry := cached.(soloChatEntry)
+			ttl := soloChatCacheTTL
+			if entry.failed {
+				ttl = soloChatFailureTTL
+			}
+			if time.Since(entry.fetchedAt) < ttl {
+				return entry.solo, true
+			}
+		}
+		return false, false
+	}
+	if solo, fresh := cachedResult(); fresh {
+		return solo
+	}
+	// Only one lookup per chat may run at once; other cache misses keep
+	// requiring a mention rather than waiting behind the same request.
+	if _, loaded := p.soloChatInFlight.LoadOrStore(chatID, struct{}{}); loaded {
+		return false
+	}
+	defer p.soloChatInFlight.Delete(chatID)
+	// Another request may have populated the cache before we acquired the slot.
+	if solo, fresh := cachedResult(); fresh {
+		return solo
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	fetch := p.soloChatFetch
+	if fetch == nil {
+		fetch = p.fetchSoloChatInfo
+	}
+	resp, err := fetch(ctx, chatID)
+	if err != nil || resp == nil {
+		p.soloChatCache.Store(chatID, soloChatEntry{failed: true, fetchedAt: time.Now()})
+		slog.Warn(p.tag()+": read chat members failed; mention still required", "chat_id", chatID, "error", err)
+		return false
+	}
+	if !resp.Success() || resp.Data == nil {
+		p.soloChatCache.Store(chatID, soloChatEntry{failed: true, fetchedAt: time.Now()})
+		slog.Warn(p.tag()+": read chat members failed; mention still required",
+			"chat_id", chatID, "code", resp.Code, "msg", resp.Msg)
+		return false
+	}
+	solo := stringValue(resp.Data.UserCount) == "1" && stringValue(resp.Data.BotCount) == "1"
+	p.soloChatCache.Store(chatID, soloChatEntry{solo: solo, fetchedAt: time.Now()})
+	// Dispatch resolves the chat name next; this response already has it.
+	if name := stringValue(resp.Data.Name); name != "" {
+		p.chatNameCache.Store(chatID, name)
+	}
+	slog.Debug(p.tag()+": chat membership read", "chat_id", chatID,
+		"user_count", stringValue(resp.Data.UserCount), "bot_count", stringValue(resp.Data.BotCount), "solo", solo)
+	return solo
+}
+
+func (p *Platform) fetchSoloChatInfo(ctx context.Context, chatID string) (*larkim.GetChatResp, error) {
+	return p.client.Im.Chat.Get(ctx, larkim.NewGetChatReqBuilder().ChatId(chatID).Build())
+}
+
 // --- Mention resolution ---
 
 const chatMemberCacheTTL = 1 * time.Hour
@@ -2887,17 +3332,33 @@ func (p *Platform) fetchChatMembers(ctx context.Context, chatID string) (map[str
 	if err != nil {
 		return nil, fmt.Errorf("%s: fetch tenant token for chat members: %w", p.tag(), err)
 	}
-	iter, err := p.client.Im.ChatMembers.GetByIterator(timeoutCtx, req, larkcore.WithTenantAccessToken(token))
-	if err != nil {
-		return nil, fmt.Errorf("%s: list chat members: %w", p.tag(), err)
-	}
-	for {
-		hasMore, member, err := iter.Next()
+	// Page manually instead of using GetByIterator: the SDK iterator ignores
+	// has_more and keeps refetching page 1 when Feishu returns an empty (not
+	// absent) page_token on the last page, which loops until the timeout.
+	pageToken := ""
+	for page := 0; page < 50; page++ {
+		if pageToken != "" {
+			req = larkim.NewGetChatMembersReqBuilder().
+				ChatId(chatID).
+				MemberIdType("open_id").
+				PageSize(100).
+				PageToken(pageToken).
+				Build()
+		}
+		resp, err := p.client.Im.ChatMembers.Get(timeoutCtx, req, larkcore.WithTenantAccessToken(token))
 		if err != nil {
-			slog.Debug(p.tag()+": fetch chat members page error", "chat_id", chatID, "error", err)
+			return nil, fmt.Errorf("%s: list chat members: %w", p.tag(), err)
+		}
+		if !resp.Success() {
+			return nil, fmt.Errorf("%s: list chat members code=%d msg=%s", p.tag(), resp.Code, resp.Msg)
+		}
+		if resp.Data == nil {
 			break
 		}
-		if member != nil && member.Name != nil && member.MemberId != nil {
+		for _, member := range resp.Data.Items {
+			if member == nil || member.Name == nil || member.MemberId == nil {
+				continue
+			}
 			name := *member.Name
 			if _, exists := members[name]; !exists {
 				members[name] = *member.MemberId
@@ -2905,9 +3366,10 @@ func (p *Platform) fetchChatMembers(ctx context.Context, chatID string) (map[str
 				members[name] = ""
 			}
 		}
-		if !hasMore {
+		if resp.Data.HasMore == nil || !*resp.Data.HasMore || resp.Data.PageToken == nil || *resp.Data.PageToken == "" {
 			break
 		}
+		pageToken = *resp.Data.PageToken
 	}
 	return members, nil
 }
@@ -3094,6 +3556,9 @@ func (p *Platform) resolveBotSenderName(appID string) string {
 // fetchSingleMessage retrieves one message by ID from the Feishu API and returns
 // its extracted content. Returns nil on any failure.
 func (p *Platform) fetchSingleMessage(ctx context.Context, messageID string) *quotedParent {
+	if p.client == nil {
+		return nil
+	}
 	apiPath := fmt.Sprintf("/open-apis/im/v1/messages/%s?card_msg_content_type=raw_card_content", messageID)
 	apiResp, err := p.client.Get(ctx, apiPath, nil, larkcore.AccessTokenTypeTenant)
 	if err != nil {
@@ -3642,12 +4107,13 @@ func walkCardValue(v any, parts *[]string) []string {
 func extractCardElements(elements []json.RawMessage, parts *[]string) {
 	for _, raw := range elements {
 		var elem struct {
-			Tag       string          `json:"tag"`
-			Content   string          `json:"content"`
-			Text      json.RawMessage `json:"text"`
-			Href      string          `json:"href"`
-			URL       string          `json:"url"`
-			Behaviors json.RawMessage `json:"behaviors"`
+			Tag       string            `json:"tag"`
+			Content   string            `json:"content"`
+			Text      json.RawMessage   `json:"text"`
+			Elements  []json.RawMessage `json:"elements"`
+			Href      string            `json:"href"`
+			URL       string            `json:"url"`
+			Behaviors json.RawMessage   `json:"behaviors"`
 			MultiURL  *struct {
 				URL        string `json:"url"`
 				PCURL      string `json:"pc_url"`
@@ -3806,12 +4272,14 @@ func extractCardElements(elements []json.RawMessage, parts *[]string) {
 			if content != "" {
 				*parts = append(*parts, content)
 			}
-			if c := cardTextContent(elem.Property.Text); c != "" {
+			if c := cardTextContent(elem.Property.Text); strings.TrimSpace(c) != "" {
 				*parts = append(*parts, c)
 			}
 		}
 		if len(elem.Property.Elements) > 0 {
 			extractCardElements(elem.Property.Elements, parts)
+		} else if len(elem.Elements) > 0 {
+			extractCardElements(elem.Elements, parts)
 		}
 	}
 }
@@ -4433,7 +4901,7 @@ func (p *Platform) sendMediaMessage(ctx context.Context, rc replyContext, msgTyp
 		_, err := p.replyMessage(ctx, rc, msgType, content)
 		return err
 	}
-	return p.createMessage(ctx, rc.chatID, msgType, content, "send media message")
+	return p.createMessage(ctx, rc.chatID, rc.receiveIDType, msgType, content, "send media message")
 }
 
 func detectFeishuFileType(mimeType, fileName string) string {
@@ -4582,13 +5050,8 @@ func buildReplyContent(content string) (msgType string, body string) {
 		b, _ := json.Marshal(map[string]string{"text": content})
 		return larkim.MsgTypeText, string(b)
 	}
-	// Prefer card for all markdown content — card schema 2.0 has the best
-	// markdown rendering (headings, blockquotes, code blocks, tables, links,
-	// strikethrough, etc.). Only fall back to post md tag when the content
-	// exceeds the card table limit (Feishu API error 11310: max 5 tables).
-	if countMarkdownTables(content) > maxCardTables {
-		return larkim.MsgTypePost, buildPostMdJSON(content)
-	}
+	// Card 2.0 lays out ordinary Markdown tables as rows or native table
+	// components. Post md does not render overflow tables reliably.
 	return larkim.MsgTypeInteractive, buildCardJSON(sanitizeMarkdownURLs(preprocessFeishuMarkdown(content)))
 }
 
@@ -4652,8 +5115,8 @@ func hasComplexMarkdown(s string) bool {
 	return false
 }
 
-// maxCardTables is the Feishu interactive card limit for table components.
-// A single card supports at most 5 tables; exceeding this causes API error 11310.
+// maxCardTables is the Feishu interactive card limit for native table components.
+// Row-based tables do not consume these slots.
 const maxCardTables = 5
 
 // countMarkdownTables counts the number of distinct markdown tables in s.
@@ -5216,14 +5679,32 @@ func (p *Platform) markThreadSessionActive(sessionKey string) bool {
 	return !loaded
 }
 
+// claimThreadQuoteBootstrap records that the first quote bootstrap was claimed
+// without granting attachment admission. The zero time is replaced by an actual
+// engagement timestamp when a legacy-accepted message reaches the thread.
+func (p *Platform) claimThreadQuoteBootstrap(sessionKey string) bool {
+	_, loaded := p.activeThreadSessions.LoadOrStore(sessionKey, time.Time{})
+	return !loaded
+}
+
 // isActiveThreadSession reports whether the given sessionKey corresponds to a
-// thread that has previously been engaged by an @bot message.
+// thread that has previously been engaged by an @bot message. With
+// attachment_wait = "mention" the engagement expires after attachment_wait_secs
+// without an @bot message; otherwise it lasts for the process lifetime.
 func (p *Platform) isActiveThreadSession(sessionKey string) bool {
 	if !p.threadIsolation || !isThreadSessionKey(sessionKey) {
 		return false
 	}
-	_, ok := p.activeThreadSessions.Load(sessionKey)
-	return ok
+	v, ok := p.activeThreadSessions.Load(sessionKey)
+	if !ok {
+		return false
+	}
+	if last, isTime := v.(time.Time); isTime {
+		if last.IsZero() || (p.attachmentWaitMentionEnabled() && time.Since(last) > p.attachmentWaitWindow()) {
+			return false
+		}
+	}
+	return true
 }
 
 // stripMentions processes @mention placeholders (e.g. @_user_1) in text.
@@ -5256,6 +5737,19 @@ func stripMentions(text string, mentions []*larkim.MentionEvent, botOpenID strin
 		}
 	}
 	return strings.TrimSpace(text)
+}
+
+// threadRootID is the root of the thread msg is in, or "" outside threads.
+// root_id names a thread only alongside thread_id: a plain reply in the main
+// channel carries the root of the chain it quotes, yet the bot answers it in
+// a new thread on the reply itself, and every later message there carries
+// the reply's id as root_id. Taking the quoted root would put the first turn
+// and the rest of that thread in two sessions.
+func threadRootID(msg *larkim.EventMessage) string {
+	if stringValue(msg.ThreadId) == "" {
+		return ""
+	}
+	return stringValue(msg.RootId)
 }
 
 // TODO: Session-key derivation and reply-thread behavior are split across multiple code paths here.
@@ -5300,7 +5794,9 @@ func (p *Platform) makeSessionKey(msg *larkim.EventMessage, chatID, userID strin
 
 	// Legacy behavior: threadIsolation uses rootID
 	if p.threadIsolation && msg != nil && stringValue(msg.ChatType) == "group" {
-		rootID := stringValue(msg.RootId)
+		// A plain reply in the main channel is answered in a new thread
+		// on the reply itself (reply_in_thread): it roots its own session.
+		rootID := threadRootID(msg)
 		if rootID == "" {
 			rootID = stringValue(msg.MessageId)
 		}
@@ -5420,6 +5916,122 @@ func (p *Platform) sessionKeyFromCardAction(chatID, userID string, value map[str
 	return fmt.Sprintf("%s:%s:%s", p.tag(), chatID, userID)
 }
 
+// cardActionSessionMatchesContext validates both the authenticated callback
+// context and the session-key shape. Unknown suffixes must fail closed: they
+// cannot be interpreted as shared sessions merely because no owner is found.
+func cardActionSessionMatchesContext(sessionKey, platformName, chatID string) bool {
+	parts := strings.Split(sessionKey, ":")
+	if chatID == "" || len(parts) < 2 || parts[0] != platformName || parts[1] != chatID {
+		return false
+	}
+	switch len(parts) {
+	case 2:
+		return true // shared chat
+	case 3:
+		return isFeishuCardOwnerID(parts[2]) // legacy owner
+	case 4:
+		switch parts[2] {
+		case "user":
+			return isFeishuCardOwnerID(parts[3])
+		case "root", "thread":
+			return parts[3] != ""
+		}
+	}
+	return false
+}
+
+func isFeishuCardOwnerID(id string) bool {
+	return (strings.HasPrefix(id, "ou_") || strings.HasPrefix(id, "on_")) && len(id) > 3
+}
+
+// requesterFromSessionKey extracts the owner from both legacy
+// {platform}:{chatID}:{openID} and explicit
+// {platform}:{chatID}:user:{openID} keys. Shared root/thread/chat keys
+// encode no requester and deliberately remain available to group members.
+func requesterFromSessionKey(sessionKey string) (string, bool) {
+	parts := strings.Split(sessionKey, ":")
+	if len(parts) < 3 {
+		return "", false
+	}
+	var id string
+	switch {
+	case len(parts) == 3:
+		id = parts[2]
+	case len(parts) == 4 && parts[2] == "user":
+		id = parts[3]
+	default:
+		return "", false
+	}
+	// Only an identifiable open_id/union_id can be owner-gated. Other ID
+	// spaces are not interchangeable with the clicker's OpenID.
+	if !isFeishuCardOwnerID(id) {
+		return "", false
+	}
+	return id, true
+}
+
+// cardActionMayCrossUser permits read-only navigation only. Even project-wide
+// provider/dir actions alter the embedded session key (history/workdir) when
+// executed, so foreign act:/ commands are always owner-only. Role-aware
+// navigation still checks the actual clicker's privileges inside core.
+func cardActionMayCrossUser(action string, userAwareHandler bool) bool {
+	if !strings.HasPrefix(action, "nav:") {
+		return false
+	}
+	fields := strings.Fields(strings.TrimPrefix(action, "nav:"))
+	if len(fields) == 0 {
+		return false
+	}
+	if fields[0] == "/help" {
+		return true
+	}
+	return userAwareHandler && (fields[0] == "/provider" || fields[0] == "/dir")
+}
+
+// rejectNonRequester returns a toast response when sessionKey belongs to a
+// single requester who is not the current clicker, and nil when the click is
+// allowed through (requester's own click, or a shared session).
+func rejectNonRequester(sessionKey, clickerOpenID, toast string) *callback.CardActionTriggerResponse {
+	owner, ok := requesterFromSessionKey(sessionKey)
+	if !ok || owner == clickerOpenID {
+		return nil
+	}
+	slog.Debug("feishu: card action by non-requester ignored", "clicker", clickerOpenID, "owner", owner)
+	return &callback.CardActionTriggerResponse{
+		Toast: &callback.Toast{
+			Type:    "info",
+			Content: toast,
+		},
+	}
+}
+
+// requesterOnlyFallback is used until the engine has provided a localizer.
+const requesterOnlyFallback = "此卡片仅提问者本人可操作 / Only the requester can operate this card"
+
+// askqStaleFallback is used until the engine has provided a localizer.
+const askqStaleFallback = "这个问题已经回答过了或已失效 / That question was already answered or is no longer active"
+
+// SetAskQuestionLiveCheck implements core.AskQuestionStateAware.
+func (p *Platform) SetAskQuestionLiveCheck(c core.AskQuestionLiveCheck) {
+	p.askqLiveCheck.Store(&c)
+}
+
+// SetLocalizer implements core.LocalizerAware.
+func (p *Platform) SetLocalizer(l core.Localizer) {
+	p.localizer.Store(&l)
+}
+
+// localize returns key in the engine's language, or fallback when no
+// localizer has been set.
+func (p *Platform) localize(key core.MsgKey, fallback string) string {
+	if l := p.localizer.Load(); l != nil && *l != nil {
+		if text := (*l)(key); text != "" {
+			return text
+		}
+	}
+	return fallback
+}
+
 func (p *Platform) shouldReplyInThread(rc replyContext) bool {
 	if rc.messageID == "" {
 		return false
@@ -5445,15 +6057,20 @@ func (p *Platform) sendNewMessageToChat(ctx context.Context, rc replyContext, ms
 	if rc.chatID == "" {
 		return fmt.Errorf("%s: chatID is empty, cannot send new message", p.tag())
 	}
-	return p.createMessage(ctx, rc.chatID, msgType, content, "send")
+	return p.createMessage(ctx, rc.chatID, rc.receiveIDType, msgType, content, "send")
 }
 
-func (p *Platform) buildReplyMessageReqBody(rc replyContext, msgType, content, uuid string) *larkim.ReplyMessageReqBody {
+// buildReplyMessageReqBody builds a reply body carrying a Feishu
+// idempotency key when idempotencyKey is non-empty. Feishu accepts the same
+// Uuid at most once per hour, so a transport-level retry after a response we
+// could not read does not post a second message when the first attempt already
+// reached the chat.
+func (p *Platform) buildReplyMessageReqBody(rc replyContext, msgType, content, idempotencyKey string) *larkim.ReplyMessageReqBody {
 	body := larkim.NewReplyMessageReqBodyBuilder().
 		MsgType(msgType).
 		Content(content)
-	if uuid != "" {
-		body.Uuid(uuid)
+	if idempotencyKey != "" {
+		body.Uuid(idempotencyKey)
 	}
 	if p.shouldReplyInThread(rc) {
 		body.ReplyInThread(true)
@@ -5461,12 +6078,24 @@ func (p *Platform) buildReplyMessageReqBody(rc replyContext, msgType, content, u
 	return body.Build()
 }
 
+// replyIdempotencyKey returns the one idempotency key shared by every attempt
+// of a logical send. The core outbox attaches a UUID to the context when it
+// owns redelivery (the same message replayed later must reuse it); otherwise a
+// fresh key is minted so that at least transport-level retries of this call
+// are deduped by Feishu.
+func replyIdempotencyKey(ctx context.Context) string {
+	if u := core.OutboxUUIDFromContext(ctx); u != "" {
+		return u
+	}
+	return uuid.NewString()
+}
+
 // replyMessage sends a reply and returns the created message_id plus real
 // thread_id if a new thread was created.
 func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, content string) (replyResult, error) {
 	req := larkim.NewReplyMessageReqBuilder().
 		MessageId(rc.messageID).
-		Body(p.buildReplyMessageReqBody(rc, msgType, content, core.OutboxUUIDFromContext(ctx))).
+		Body(p.buildReplyMessageReqBody(rc, msgType, content, replyIdempotencyKey(ctx))).
 		Build()
 	var result replyResult
 	err := p.withTransientRetry(ctx, "reply", func() error {
@@ -5480,13 +6109,20 @@ func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, c
 				statusCode = resp.ApiResp.StatusCode
 			}
 			if !resp.Success() || (statusCode != 0 && (statusCode < http.StatusOK || statusCode >= http.StatusMultipleChoices)) {
-				return &feishuSendAPIError{
+				apiErr := &feishuSendAPIError{
 					platformTag: p.tag(),
 					operation:   "reply",
 					statusCode:  statusCode,
 					code:        resp.Code,
 					msg:         resp.Msg,
 				}
+				// Code 2200 is Feishu's "internal error" and may be returned
+				// after the message was already delivered. Mark it so callers
+				// do not treat the reply as safely un-sent and re-post it.
+				if resp.Code == 2200 {
+					return fmt.Errorf("%w: %w", apiErr, core.ErrMaybeDelivered)
+				}
+				return apiErr
 			}
 			if resp.Data != nil && resp.Data.MessageId != nil && *resp.Data.MessageId != "" {
 				result.messageID = *resp.Data.MessageId
@@ -5500,7 +6136,21 @@ func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, c
 	return result, err
 }
 
-func (p *Platform) createMessage(ctx context.Context, chatID, msgType, content, op string) error {
+// createMessageReceiveIDType maps the reply context's receive ID type onto the
+// Feishu CreateMessage ReceiveIdType enum. An empty or unknown value falls back
+// to chat_id, which is what every non-bot-menu path uses.
+func createMessageReceiveIDType(receiveIDType string) string {
+	switch receiveIDType {
+	case "open_id":
+		return larkim.CreateMessageV1ReceiveIDTypeOpenId
+	case "union_id":
+		return larkim.CreateMessageV1ReceiveIDTypeUnionId
+	default:
+		return larkim.CreateMessageV1ReceiveIDTypeChatId
+	}
+}
+
+func (p *Platform) createMessage(ctx context.Context, chatID, receiveIDType, msgType, content, op string) error {
 	createBody := larkim.NewCreateMessageReqBodyBuilder().
 		ReceiveId(chatID).
 		MsgType(msgType).
@@ -5509,7 +6159,7 @@ func (p *Platform) createMessage(ctx context.Context, chatID, msgType, content, 
 		createBody.Uuid(u)
 	}
 	req := larkim.NewCreateMessageReqBuilder().
-		ReceiveIdType(larkim.CreateMessageV1ReceiveIDTypeChatId).
+		ReceiveIdType(createMessageReceiveIDType(receiveIDType)).
 		Body(createBody.Build()).
 		Build()
 	return p.withTransientRetry(ctx, op, func() error {
@@ -5932,6 +6582,11 @@ func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
 		return nil, fmt.Errorf("%s: invalid session key %q", p.tag(), sessionKey)
 	}
 	rc := replyContext{chatID: parts[1], sessionKey: sessionKey}
+	if strings.HasPrefix(parts[1], "ou_") {
+		rc.receiveIDType = "open_id"
+	} else if strings.HasPrefix(parts[1], "on_") {
+		rc.receiveIDType = "union_id"
+	}
 	if len(parts) == 3 {
 		if rootID, ok := parseThreadRootID(parts[2]); ok {
 			rc.messageID = rootID
@@ -6042,6 +6697,10 @@ type feishuPreviewHandle struct {
 	// See UpdateMessageWithStatusFooter idempotency guard.
 	lastCardBody   string
 	lastCardFooter string
+	// progress is what a progress card sent as a card entity shows, so a
+	// refresh updates it in place (progress_card_entity.go); nil otherwise.
+	progressMu sync.Mutex
+	progress   *progressCardModel
 }
 
 // buildCardJSON builds a Feishu interactive card JSON string with a markdown element.
@@ -6049,7 +6708,11 @@ type feishuPreviewHandle struct {
 // Card font is inherently smaller than Post/Text — this is a Feishu platform limitation.
 func buildCardJSON(content string) string {
 	content = stripModelFillerLines(content)
-	content = sanitizeCardMarkdownForCard(content)
+	// prepareCardMarkdown normalizes URLs/headings/code and strips invalid
+	// images. The native-table budget is applied by buildCardBodyElements,
+	// which draws each table as rows when it can, so many small tables are
+	// not downgraded to code blocks up front.
+	content = prepareCardMarkdown(content)
 	return marshalReplyCard(buildCardBodyElements(content), func(body []map[string]any) []map[string]any {
 		return body
 	}, content)
@@ -6070,7 +6733,7 @@ func marshalReplyCard(body []map[string]any, withTail func([]map[string]any) []m
 	b := marshal(body)
 	transformed := len(body) != 1 || body[0]["tag"] != "markdown"
 	if len(b) > maxRichCardJSONBytes && transformed {
-		b = marshal([]map[string]any{{"tag": "markdown", "content": content}})
+		b = marshal([]map[string]any{{"tag": "markdown", "content": sanitizeCardMarkdownForCard(content)}})
 	}
 	return string(b)
 }
@@ -6082,9 +6745,8 @@ func buildCardJSONWithStatusFooter(content, footer string) string {
 	if strings.TrimSpace(footer) == "" {
 		return buildCardJSON(content)
 	}
-	segments := sanitizeCardMarkdownSegmentsForCard([]string{content, footer})
-	content = segments[0]
-	footer = segments[1]
+	content = prepareCardMarkdown(content)
+	footer = sanitizeCardMarkdownForCard(footer)
 	return marshalReplyCard(buildCardBodyElements(content), func(body []map[string]any) []map[string]any {
 		return append(body,
 			map[string]any{"tag": "hr"},
@@ -6443,24 +7105,6 @@ func progressPanelTitle(label string, count int, lang string) string {
 	return label
 }
 
-// Panels always start collapsed. Every card update re-sends the whole card, so
-// an expanded flag would re-open the panels on each refresh and make the text
-// below them jump while the turn is running.
-func buildProgressPanel(title string, elements []map[string]any) map[string]any {
-	return map[string]any{
-		"tag":              "collapsible_panel",
-		"expanded":         false,
-		"background_color": "grey",
-		"header": map[string]any{
-			"title": map[string]any{"tag": "plain_text", "content": title},
-		},
-		"border":           map[string]any{"color": "grey"},
-		"vertical_spacing": "8px",
-		"padding":          "4px 8px",
-		"elements":         elements,
-	}
-}
-
 func buildProgressPanelElements(items []core.ProgressCardEntry, lang string) []map[string]any {
 	elements := make([]map[string]any, 0, len(items))
 	for _, item := range items {
@@ -6469,88 +7113,12 @@ func buildProgressPanelElements(items []core.ProgressCardEntry, lang string) []m
 	return elements
 }
 
-func appendProgressGroupedElements(elements []map[string]any, items []core.ProgressCardEntry, lang string) []map[string]any {
-	reasoning, tools, others := splitProgressItemsByLane(items)
-	if len(reasoning) > 0 {
-		elements = append(elements, buildProgressPanel(
-			progressPanelTitle("Reasoning", len(reasoning), lang),
-			buildProgressPanelElements(reasoning, lang),
-		))
-	}
-	if len(tools) > 0 {
-		elements = append(elements, buildProgressPanel(
-			progressPanelTitle("Tools", len(tools), lang),
-			buildProgressPanelElements(tools, lang),
-		))
-	}
-	if len(others) > 0 {
-		elements = append(elements, buildProgressPanel(
-			progressPanelTitle("Updates", len(others), lang),
-			buildProgressPanelElements(others, lang),
-		))
-	}
-	return elements
-}
-
 func buildProgressCardJSONFromPayload(payload *core.ProgressCardPayload) string {
-	items := normalizeProgressItems(payload)
-	if len(items) == 0 {
+	if len(normalizeProgressItems(payload)) == 0 {
 		return buildCardJSON(" ")
 	}
-
-	agent := progressAgentLabel(payload.Agent)
-	title, template, footer := progressStateMeta(payload.State, payload.Lang, agent)
-
-	elements := make([]map[string]any, 0, len(items)+3)
-	if payload.Truncated {
-		truncatedText := "Showing latest updates only."
-		if isZhLikeProgressLang(payload.Lang) {
-			truncatedText = "仅显示最近更新。"
-		}
-		elements = append(elements, map[string]any{
-			"tag": "div",
-			"text": map[string]any{
-				"tag":        "plain_text",
-				"content":    truncatedText,
-				"text_size":  "notation",
-				"text_color": "grey",
-			},
-		})
-		elements = append(elements, map[string]any{"tag": "hr"})
-	}
-
-	elements = appendProgressGroupedElements(elements, items, payload.Lang)
-	if footer != "" {
-		elements = append(elements, map[string]any{"tag": "hr"})
-		elements = append(elements, map[string]any{
-			"tag": "div",
-			"text": map[string]any{
-				"tag":        "plain_text",
-				"content":    footer,
-				"text_size":  "notation",
-				"text_color": "grey",
-			},
-		})
-	}
-
-	card := map[string]any{
-		"schema": "2.0",
-		"config": map[string]any{
-			"wide_screen_mode": true,
-		},
-		"header": map[string]any{
-			"title": map[string]any{
-				"tag":     "plain_text",
-				"content": title,
-			},
-			"template": template,
-		},
-		"body": map[string]any{
-			"elements": elements,
-		},
-	}
-	b, _ := json.Marshal(card)
-	return string(b)
+	_, cardJSON := newProgressCard(payload)
+	return cardJSON
 }
 
 func buildPreviewCardJSON(content string) string {
@@ -6596,6 +7164,7 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 	var cardJSON string
 	var sendContent string // what goes into the Im.Message.Create / Reply content field
 	var cardID string      // cardkit-v1 entity id (empty = no streaming text path)
+	var progress *progressCardModel
 	if isCardJSON(content) {
 		cardJSON = content
 		// Try cardkit-v1 two-step flow regardless of Reply vs Create. Both
@@ -6608,6 +7177,19 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 		} else {
 			slog.Info(p.tag()+": create card entity failed, falling back to inline card JSON",
 				"error", err)
+			sendContent = cardJSON
+		}
+	} else if payload, ok := core.ParseProgressCardPayload(content); ok && len(normalizeProgressItems(payload)) > 0 {
+		// Sent as a card entity so refreshes update it in place and keep the
+		// panels the reader opened (progress_card_entity.go).
+		progress, cardJSON = newProgressCard(payload)
+		if id, err := p.createCardEntity(ctx, cardJSON); err == nil {
+			cardID = id
+			sendContent = fmt.Sprintf(`{"type":"card","data":{"card_id":"%s"}}`, id)
+		} else {
+			slog.Info(p.tag()+": create progress card entity failed, falling back to inline card JSON",
+				"error", err)
+			progress = nil
 			sendContent = cardJSON
 		}
 	} else {
@@ -6642,7 +7224,7 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 		}
 	} else {
 		req := larkim.NewCreateMessageReqBuilder().
-			ReceiveIdType(larkim.CreateMessageV1ReceiveIDTypeChatId).
+			ReceiveIdType(createMessageReceiveIDType(rc.receiveIDType)).
 			Body(larkim.NewCreateMessageReqBodyBuilder().
 				ReceiveId(chatID).
 				MsgType(larkim.MsgTypeInteractive).
@@ -6674,7 +7256,7 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 		return nil, fmt.Errorf("%s: send preview: no message ID returned", p.tag())
 	}
 
-	return &feishuPreviewHandle{messageID: msgID, chatID: chatID, cardID: cardID}, nil
+	return &feishuPreviewHandle{messageID: msgID, chatID: chatID, cardID: cardID, progress: progress}, nil
 }
 
 // createCardEntity calls the cardkit-v1 Create Card Entity API
@@ -6793,6 +7375,19 @@ func (p *Platform) UpdateMessage(ctx context.Context, previewHandle any, content
 		return fmt.Errorf("%s: invalid preview handle type %T", p.tag(), previewHandle)
 	}
 
+	payload, isProgress := core.ParseProgressCardPayload(content)
+	if isProgress && !isCardJSON(content) {
+		if handled, err := p.updateProgressCardEntity(ctx, h, payload); handled {
+			return err
+		}
+	} else {
+		// Anything else replaces the whole card, so it is no longer the
+		// progress card the in-place updates know.
+		h.progressMu.Lock()
+		h.progress = nil
+		h.progressMu.Unlock()
+	}
+
 	cardJSON := ""
 	if isCardJSON(content) {
 		// Card 2.0: engine passes full card JSON directly, skip all processing.
@@ -6800,7 +7395,7 @@ func (p *Platform) UpdateMessage(ctx context.Context, previewHandle any, content
 		h.mu.Lock()
 		h.lastContent = content
 		h.mu.Unlock()
-	} else if payload, ok := core.ParseProgressCardPayload(content); ok {
+	} else if isProgress {
 		cardJSON = buildProgressCardJSONFromPayload(payload)
 	} else {
 		processed := content
@@ -6942,6 +7537,12 @@ func (p *Platform) updateCardEntity(ctx context.Context, h *feishuPreviewHandle,
 }
 
 func (p *Platform) Stop() error {
+	p.mu.Lock()
+	p.lifecycleStopping = true
+	p.mu.Unlock()
+	if p.isWSPrimary && p.sharedGroup != nil {
+		p.sharedGroup.stopLifecycle(fmt.Errorf("feishu: primary connection stopped"))
+	}
 	// Issue #1618: stop the background supervisor that retries the
 	// bot-info API when startup discovery fails. Without this the
 	// goroutine could outlive the platform and leak into the next
@@ -6969,6 +7570,8 @@ func (p *Platform) Stop() error {
 	}
 	// Flush any pending image batches so buffered images aren't lost on shutdown.
 	p.flushImageBatches()
+	p.flushInboundCoalesced()
+	p.dropAllStagedAttachments()
 	return nil
 }
 
@@ -7019,15 +7622,23 @@ func (p *Platform) SendAudio(ctx context.Context, rctx any, audio []byte, format
 		format = "opus"
 	}
 
+	// Feishu renders the voice bubble's total length only when the upload
+	// carries the duration field (milliseconds). Parse it from the Ogg/Opus
+	// granule position (48 kHz sample count) so the bubble shows its length.
+	durationMs := core.OpusDurationMs(audio)
+
 	var uploadResp *larkim.CreateFileResp
 	if err := p.withTransientRetry(ctx, "upload audio", func() error {
 		return p.withFreshTenantAccessTokenRetry(ctx, "upload audio", func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
+			body := larkim.NewCreateFileReqBodyBuilder().
+				FileType(larkim.CreateFileFileTypeOpus).
+				FileName("tts_audio.opus").
+				File(bytes.NewReader(audio))
+			if durationMs > 0 {
+				body.Duration(durationMs)
+			}
 			req := larkim.NewCreateFileReqBuilder().
-				Body(larkim.NewCreateFileReqBodyBuilder().
-					FileType(larkim.CreateFileFileTypeOpus).
-					FileName("tts_audio.opus").
-					File(bytes.NewReader(audio)).
-					Build()).
+				Body(body.Build()).
 				Build()
 			var err error
 			uploadResp, err = client.Im.File.Create(ctx, req, options...)
@@ -7047,7 +7658,7 @@ func (p *Platform) SendAudio(ctx context.Context, rctx any, audio []byte, format
 	}
 	fileKey := *uploadResp.Data.FileKey
 
-	slog.Debug(p.tag()+": audio uploaded", "file_key", fileKey, "format", format, "size", len(audio))
+	slog.Debug(p.tag()+": audio uploaded", "file_key", fileKey, "format", format, "size", len(audio), "duration_ms", durationMs)
 
 	audioMsg := larkim.MessageAudio{FileKey: fileKey}
 	audioContent, err := audioMsg.String()
@@ -7169,7 +7780,7 @@ func (p *Platform) parsePostBody(raw string) *postLang {
 	}
 	var langMap map[string]postLang
 	if err := json.Unmarshal([]byte(raw), &langMap); err != nil || len(langMap) == 0 {
-		slog.Error(p.tag()+": failed to parse post content", "raw", raw)
+		slog.Error(p.tag()+": failed to parse post content", "raw_bytes", len(raw))
 		return nil
 	}
 	keys := make([]string, 0, len(langMap))
@@ -7298,7 +7909,7 @@ func (p *Platform) onBotMenu(event *larkapplication.P2BotMenuV6) error {
 		Content:    content,
 		UserID:     userID,
 		UserName:   userName,
-		ReplyCtx:   replyContext{chatID: userID, sessionKey: sessionKey},
+		ReplyCtx:   replyContext{chatID: userID, sessionKey: sessionKey, receiveIDType: "open_id"},
 	})
 	return nil
 }
@@ -7388,6 +7999,7 @@ type toolDescriptor struct {
 	Title           string
 	Sanitizer       toolSanitizer
 	ParamKeys       []string
+	DetailKeys      []string
 	SummaryPatterns []*regexp.Regexp
 }
 
@@ -7396,6 +8008,14 @@ type toolDisplay struct {
 	IconToken string
 	Detail    string
 }
+
+// Long tool inputs (a heredoc'd Python script, a large patch) would otherwise
+// fill a card with hundreds of lines. Card details keep the head of such
+// values and say how much was left out.
+const (
+	maxToolDetailLines = 15
+	maxToolDetailRunes = 1500
+)
 
 var toolDescriptors = []toolDescriptor{
 	{
@@ -7411,7 +8031,8 @@ var toolDescriptors = []toolDescriptor{
 		IconToken:       "file-link-text_outlined",
 		Title:           "Read",
 		Sanitizer:       toolSanitizerPath,
-		ParamKeys:       []string{"file_path", "path", "file"},
+		ParamKeys:       []string{"filePath", "file_path", "path", "file"},
+		DetailKeys:      []string{"filePath", "file_path", "path", "file", "offset", "limit"},
 		SummaryPatterns: []*regexp.Regexp{regexp.MustCompile(`(?i)^(?:read|open)\s+(?:file\s+)?(.+)$`)},
 	},
 	{
@@ -7420,6 +8041,7 @@ var toolDescriptors = []toolDescriptor{
 		Title:           "Edit",
 		Sanitizer:       toolSanitizerPath,
 		ParamKeys:       []string{"file_path", "path", "file"},
+		DetailKeys:      []string{"filePath", "file_path", "path", "file", "patchText", "patch_text"},
 		SummaryPatterns: []*regexp.Regexp{regexp.MustCompile(`(?i)^(?:edit|write|patch)\s+(?:file\s+)?(.+)$`)},
 	},
 	{
@@ -7451,6 +8073,7 @@ var toolDescriptors = []toolDescriptor{
 		Title:           "Search text",
 		Sanitizer:       toolSanitizerGeneric,
 		ParamKeys:       []string{"pattern"},
+		DetailKeys:      []string{"pattern", "include", "path", "file_path", "glob"},
 		SummaryPatterns: []*regexp.Regexp{regexp.MustCompile(`(?i)^(?:search\s+text(?:\s+by\s+pattern)?|grep)\s+(.+)$`)},
 	},
 	{
@@ -7459,6 +8082,7 @@ var toolDescriptors = []toolDescriptor{
 		Title:           "Search files",
 		Sanitizer:       toolSanitizerGeneric,
 		ParamKeys:       []string{"pattern", "query"},
+		DetailKeys:      []string{"pattern", "include", "path"},
 		SummaryPatterns: []*regexp.Regexp{regexp.MustCompile(`(?i)^(?:search\s+files(?:\s+by\s+pattern)?|glob)\s+(.+)$`)},
 	},
 	{
@@ -7474,6 +8098,7 @@ var toolDescriptors = []toolDescriptor{
 		Title:           "Run command",
 		Sanitizer:       toolSanitizerCommand,
 		ParamKeys:       []string{"cmd", "command", "script", "description"},
+		DetailKeys:      []string{"cmd", "command", "script", "description", "cwd", "timeout"},
 		SummaryPatterns: []*regexp.Regexp{regexp.MustCompile(`(?i)^(?:run|execute)\s+(?:command|script)?\s*(.+)$`)},
 	},
 	{
@@ -7662,14 +8287,21 @@ func buildToolDisplay(toolName, detail string) toolDisplay {
 	}
 
 	rawDetail := strings.TrimSpace(detail)
+	structured := false
 	if desc != nil {
 		if extracted := extractToolDetailFromJSON(rawDetail, *desc); extracted != "" {
+			// Long fields are already capped one by one, keeping short ones
+			// such as cwd/timeout/filePath visible.
 			rawDetail = extracted
+			structured = true
 		} else if extracted := extractToolDetailFromSummary(rawDetail, *desc); extracted != "" {
 			rawDetail = extracted
 		}
 	}
 	cleanDetail := sanitizeToolDetail(sanitizer, rawDetail)
+	if !structured {
+		cleanDetail = truncateToolDetail(cleanDetail)
+	}
 	if desc != nil && desc.Title == "Read" && isSkillPathValue(cleanDetail) {
 		title = "Skill Read"
 	}
@@ -7684,6 +8316,10 @@ func buildToolDisplay(toolName, detail string) toolDisplay {
 
 func classifyCommandToolDetail(detail string) (title, icon string, ok bool) {
 	command := strings.ToLower(strings.TrimSpace(stripToolDisplayQuotes(detail)))
+	if newline := strings.IndexByte(command, '\n'); newline >= 0 {
+		command = command[:newline]
+	}
+	command = regexp.MustCompile(`^(?:cmd|command|script):\s*`).ReplaceAllString(command, "")
 	if command == "" {
 		return "", "", false
 	}
@@ -7737,14 +8373,21 @@ func extractToolDetailFromJSON(text string, desc toolDescriptor) string {
 	if text == "" || len(desc.ParamKeys) == 0 {
 		return ""
 	}
-	candidates := []string{text}
-	if idx := strings.Index(text, "{"); idx > 0 {
-		candidates = append(candidates, text[idx:])
-	}
-	for _, candidate := range candidates {
-		var params map[string]any
-		if err := json.Unmarshal([]byte(candidate), &params); err != nil {
-			continue
+	for _, params := range toolInputObjects(text) {
+		if len(desc.DetailKeys) > 0 {
+			var details []string
+			for _, key := range desc.DetailKeys {
+				if value := extractScalarText(params[key]); value != "" {
+					value = sanitizeToolDetail(desc.Sanitizer, value)
+					if isLongToolDetailKey(key) {
+						value = truncateToolDetail(value)
+					}
+					details = append(details, key+": "+value)
+				}
+			}
+			if len(details) > 0 {
+				return strings.Join(details, "\n")
+			}
 		}
 		if desc.Title == "Search text" {
 			if pattern := extractScalarText(params["pattern"]); pattern != "" {
@@ -7767,6 +8410,61 @@ func extractToolDetailFromJSON(text string, desc toolDescriptor) string {
 		}
 	}
 	return ""
+}
+
+// toolInputObjects parses a tool input that is either a JSON object or text
+// wrapping one (a markdown fence, a label in front of it). The wrapped object is
+// decoded from its first "{" up to where the object ends, rather than sliced to
+// the last "}" in the text, which picks the wrong brace when the trailing text
+// contains one of its own.
+func toolInputObjects(text string) []map[string]any {
+	var whole map[string]any
+	if err := json.Unmarshal([]byte(text), &whole); err == nil {
+		return []map[string]any{whole}
+	}
+	start := strings.Index(text, "{")
+	if start < 0 {
+		return nil
+	}
+	var embedded map[string]any
+	if err := json.NewDecoder(strings.NewReader(text[start:])).Decode(&embedded); err != nil {
+		return nil
+	}
+	return []map[string]any{embedded}
+}
+
+// isLongToolDetailKey reports the tool-input fields that can run to hundreds of
+// lines: commands/scripts and patch bodies.
+func isLongToolDetailKey(key string) bool {
+	switch key {
+	case "cmd", "command", "script", "patchText", "patch_text":
+		return true
+	default:
+		return false
+	}
+}
+
+// truncateToolDetail keeps the first maxToolDetailLines lines (and at most
+// maxToolDetailRunes runes) of a tool detail and notes how much was dropped.
+func truncateToolDetail(value string) string {
+	value = strings.ReplaceAll(value, "\r\n", "\n")
+	lines := strings.Split(value, "\n")
+	note := ""
+	if len(lines) > maxToolDetailLines {
+		note = fmt.Sprintf("(+%d more lines)", len(lines)-maxToolDetailLines)
+		lines = lines[:maxToolDetailLines]
+	}
+	kept := strings.Join(lines, "\n")
+	if runes := []rune(kept); len(runes) > maxToolDetailRunes {
+		kept = string(runes[:maxToolDetailRunes])
+		if note == "" {
+			note = "(truncated)"
+		}
+	}
+	if note == "" {
+		return value
+	}
+	return strings.TrimRight(kept, "\n") + "\n" + note
 }
 
 func extractScalarText(value any) string {
@@ -7871,6 +8569,9 @@ func sanitizeToolDetail(kind toolSanitizer, value string) string {
 	case toolSanitizerCommand:
 		return sanitizeCommandLike(cleaned)
 	case toolSanitizerPath:
+		if strings.Contains(cleaned, "://") || strings.Contains(cleaned, "?") {
+			return sanitizeURLText(cleaned)
+		}
 		return redactInlineSecrets(strings.TrimSpace(cleaned))
 	default:
 		return redactInlineSecrets(cleaned)
@@ -7901,8 +8602,10 @@ func sanitizeURLText(value string) string {
 	if value == "" {
 		return ""
 	}
-	if u, err := url.Parse(value); err == nil && u.Scheme != "" && u.Host != "" {
-		u.User = nil
+	if u, err := url.Parse(value); err == nil && ((u.Scheme != "" && u.Host != "") || u.RawQuery != "") {
+		if u.Scheme != "" && u.Host != "" {
+			u.User = nil
+		}
 		q := u.Query()
 		for key := range q {
 			if sensitiveNameRe.MatchString(key) {
@@ -8502,13 +9205,17 @@ func optimizeFeishuCardMarkdown(text string) string {
 	return restoreFencedCodeBlocks(protected, blocks)
 }
 
+func prepareCardMarkdown(text string) string {
+	prepared := sanitizeMarkdownURLs(preprocessFeishuMarkdown(text))
+	prepared = stripInvalidFeishuCardImages(prepared)
+	return optimizeFeishuCardMarkdown(prepared)
+}
+
 func sanitizeCardMarkdownSegmentsForCard(texts []string) []string {
 	out := make([]string, len(texts))
 	remainingBudget := feishuCardTableLimit
 	for i, text := range texts {
-		prepared := sanitizeMarkdownURLs(preprocessFeishuMarkdown(text))
-		prepared = stripInvalidFeishuCardImages(prepared)
-		prepared = optimizeFeishuCardMarkdown(prepared)
+		prepared := prepareCardMarkdown(text)
 		prepared, remainingBudget = sanitizeCardMarkdownTables(prepared, remainingBudget)
 		out[i] = prepared
 	}
@@ -8987,7 +9694,11 @@ func splitMarkdownByTables(md string, maxTables int) []string {
 	parts := make([]string, 0, (len(matches)+maxTables-1)/maxTables)
 	start := 0
 	for i := maxTables; i < len(matches); i += maxTables {
-		splitAt := matches[i].start
+		// Cut at the start of the prose that captions the next card's first
+		// table, so a caption stays with the table it introduces. Every byte
+		// still lands in exactly one part, so joining the parts reproduces the
+		// input exactly.
+		splitAt := markdownTableSplitPoint(md, matches, i)
 		part := md[start:splitAt]
 		if strings.TrimSpace(part) != "" {
 			parts = append(parts, part)
@@ -8998,6 +9709,30 @@ func splitMarkdownByTables(md string, maxTables int) []string {
 		parts = append(parts, tail)
 	}
 	return parts
+}
+
+// markdownTableSplitPoint returns where the card that starts with table i
+// begins. Prose in the paragraph right before that table (a caption such as
+// "Before T4") moves to the next card. The cut never lands inside the previous
+// table, so adjacent tables without a caption split exactly at table i.
+func markdownTableSplitPoint(md string, matches []markdownTextMatch, i int) int {
+	tableStart := matches[i].start
+	if i == 0 {
+		return tableStart
+	}
+	prevEnd := matches[i-1].end
+	pos := tableStart
+	for pos > prevEnd && strings.ContainsRune(" \t\r\n", rune(md[pos-1])) {
+		pos--
+	}
+	if pos <= prevEnd {
+		return tableStart
+	}
+	blank := strings.LastIndex(md[:pos], "\n\n")
+	if blank < 0 || blank+2 < prevEnd {
+		return tableStart
+	}
+	return blank + 2
 }
 
 // BuildRichCard implements core.RichCardSupporter. The engine pre-composes
@@ -9019,12 +9754,11 @@ func (p *Platform) BuildRichCardCounts(status core.CardStatus, title string, thi
 	})
 }
 
-// SplitMarkdownByTables implements core.MarkdownTableSplitter.
-func (p *Platform) SplitMarkdownByTables(md string, maxTables int) []string {
-	if maxTables > feishuCardTableLimit {
-		maxTables = feishuCardTableLimit
-	}
-	return splitMarkdownByTables(md, maxTables)
+// SplitMarkdownByTables implements core.MarkdownTableSplitter. The card table
+// budget is owned by the platform: a part never carries more than
+// feishuCardTableLimit Markdown tables.
+func (p *Platform) SplitMarkdownByTables(md string) []string {
+	return splitMarkdownByTables(md, feishuCardTableLimit)
 }
 
 // SetPreviewStatus updates the card header color to reflect the agent's current state.

@@ -1,5 +1,36 @@
 # HANDOFF — cc-connect
 
+## 2026-12-02：上游同步、生产部署与实测验收
+
+- **隔离工作树**：`~/tujia_workspace/.webcodex-worktrees/cc-connect-ba289db5`，
+  分支 `sync-upstream-1201`，基于 `8c5d4fe8`，合并
+  `upstream/main@af4e75d9`；初始 16 个冲突全部解决。
+- **保留本地功能**：通用 ACP、Hermes、CodeBuddy 模型预热和权限 Profile；
+  飞书 Thread/ACK/Quote、长表格分片、counts_only 非阻塞异步刷新、
+  工具/思考计数及 Stop 终态。
+- **安全与稳定修复**：保留上游日志脱敏，补齐飞书 user:owner 解析、
+  卡片 session key 形态及群/平台归属校验、Delete Mode 表单 key，
+  拒绝跨用户私有会话写操作；Core orphan queue 纳入 turnWg。
+- **最终自动化门禁**：最终代码 `go test ./... -p 1 -count=1 -timeout=210s`
+  退出码 0（Core 44.571s、Feishu 96.580s）；build、vet、diff check 通过。
+  Codex codex-auto-review 独立审查完成，最终 nil dedup receiver finding
+  经源码和定向测试确认误报（IsDuplicate 支持 nil receiver）。
+- **部署**：北京时间 2026-12-02 07:17:24，arm64 no_web 二进制已替换，
+  SHA256 `b9a3b47adaeae727fd7c42b6aa56213acb90e005b5b8a677fe146be76f194aa6`。
+  旧二进制备份 `~/tujia_workspace/cc-connect/cc-connect-arm64.bak-20261202_071719-pre-sync-1201`。
+  PID 91338 → 4957，P1-06 重启后 PID 33110，五项目均 platform ready，API socket 正常。
+  未修改生产配置；用户自行验证了模型切换。
+- **飞书真实 E2E**：使用两个途家 Bot 双向 @ 触发，发送成功由 CLI 确认，
+  回复和 UI 由用户确认（不回读群消息）。13 项完整通过、1 项部分通过、
+  1 项主动跳过、0 项已确认失败；具体矩阵见 SYNC-GUIDE.md §9。
+- **剩余边界**：普通文件附件未验证；P0-04 用户级卡片权限测试主动跳过，
+  当前话题级共享会话不具备个人 owner 语义；五项目各自完整 E2E 未覆盖。
+  非 ACP keep-alive CancelTurn 潜在旧事件循环竞争仍待独立回归；
+  ACP 保留 RequiresRestartAfterCancel。
+- **工作区边界**：先提交、推送隔离同步分支，再合入主工作区新增文档；
+  不混入 Summary/Header 新功能，不覆盖主工作区未提交改动或 backups/。
+  本次提交只补验收文档，业务代码仍与已经部署的候选一致。
+
 ## 2026-11-13：当前上游同步（优先阅读）
 
 - **分支**：`sync-upstream-1113`，基于本地稳定定制分支

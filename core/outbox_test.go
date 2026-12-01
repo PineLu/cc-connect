@@ -34,7 +34,7 @@ type tableChunkOutboxPlatform struct {
 	splitCalls int
 }
 
-func (p *tableChunkOutboxPlatform) SplitMarkdownByTables(md string, _ int) []string {
+func (p *tableChunkOutboxPlatform) SplitMarkdownByTables(md string) []string {
 	p.splitCalls++
 	return strings.Split(md, "\n--CARD-SPLIT--\n")
 }

@@ -29,7 +29,7 @@ func (p *interactivePlatform) ReplyCard(ctx context.Context, rctx any, card *cor
 		if rc.chatID == "" {
 			return fmt.Errorf("%s: chatID is empty, cannot send card", p.tag())
 		}
-		return p.createMessage(ctx, rc.chatID, larkim.MsgTypeInteractive, cardJSON, "send card")
+		return p.createMessage(ctx, rc.chatID, rc.receiveIDType, larkim.MsgTypeInteractive, cardJSON, "send card")
 	}
 	_, err := p.replyMessage(ctx, rc, larkim.MsgTypeInteractive, cardJSON)
 	return err
@@ -50,7 +50,7 @@ func (p *interactivePlatform) SendCard(ctx context.Context, rctx any, card *core
 	}
 
 	cardJSON := renderCard(card, rc.sessionKey)
-	return p.createMessage(ctx, rc.chatID, larkim.MsgTypeInteractive, cardJSON, "send card")
+	return p.createMessage(ctx, rc.chatID, rc.receiveIDType, larkim.MsgTypeInteractive, cardJSON, "send card")
 }
 
 // RefreshCard updates a previously rendered card in-place using the Patch API.
@@ -109,7 +109,7 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 			"template": color,
 		}
 	}
-	if transformed, ok := renderDeleteModeCheckerCard(card, result); ok {
+	if transformed, ok := renderDeleteModeCheckerCard(card, result, sessionKey); ok {
 		return transformed
 	}
 
@@ -266,7 +266,7 @@ type deleteModeCheckerRow struct {
 	checked bool
 }
 
-func renderDeleteModeCheckerCard(card *core.Card, base map[string]any) (map[string]any, bool) {
+func renderDeleteModeCheckerCard(card *core.Card, base map[string]any, sessionKey string) (map[string]any, bool) {
 	if card == nil {
 		return nil, false
 	}
@@ -359,7 +359,7 @@ func renderDeleteModeCheckerCard(card *core.Card, base map[string]any) (map[stri
 					"type":             "danger",
 					"name":             "delete_mode_submit",
 					"form_action_type": "submit",
-					"value":            map[string]string{"action": "act:/delete-mode form-submit"},
+					"value":            map[string]string{"action": "act:/delete-mode form-submit", "session_key": sessionKey},
 				},
 			},
 		},
@@ -375,7 +375,7 @@ func renderDeleteModeCheckerCard(card *core.Card, base map[string]any) (map[stri
 					"text":  plainText(cancelText),
 					"type":  "default",
 					"name":  "delete_mode_cancel",
-					"value": map[string]string{"action": "act:/delete-mode cancel"},
+					"value": map[string]string{"action": "act:/delete-mode cancel", "session_key": sessionKey},
 				},
 			},
 		})
@@ -399,7 +399,7 @@ func renderDeleteModeCheckerCard(card *core.Card, base map[string]any) (map[stri
 			if btnType == "" {
 				btnType = "default"
 			}
-			valMap := map[string]string{"action": btn.Value}
+			valMap := map[string]string{"action": btn.Value, "session_key": sessionKey}
 			for k, v := range btn.Extra {
 				valMap[k] = v
 			}

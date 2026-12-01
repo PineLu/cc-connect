@@ -1,5 +1,11 @@
 # Changelog
 
+## Local fork: upstream sync and production validation (2026-12-02)
+
+- Merge upstream `main@af4e75d9` into the local counts-only rich-card baseline, preserving ACP compatibility, Feishu thread and mention handling, asynchronous card updates, and stop finalization.
+- Harden Feishu card callback session/owner validation and Delete Mode callbacks; track orphan queue recovery in the engine shutdown wait group.
+- Final full Go regression passed; deployed arm64 no_web build and validated both directions of Feishu bot communication, ACP cancellation/recovery, thread isolation, queue ordering, restart/resume, rich-card updates and long text. See SYNC-GUIDE.md §9 for the exact validation scope and remaining tests.
+
 ## Local fork: Feishu `counts_only` asynchronous updates (2026-11-14)
 
 - Coalesce high-volume thinking/tool events into one per-turn worker with a two-second full-card refresh cadence and serialized fast CardKit text streaming. Intermediate Feishu API calls no longer block ACP event consumption; old frames cannot overwrite Done, Stopped, or Error cards. Pending turns use distinct workers.
@@ -35,6 +41,13 @@ Beta since v1.5.0 stable — 16 merged PRs focused on Feishu/Weixin reliability,
   preserve legacy Feishu card URLs while accepting Card 2.0, enforce
   `group_only` private-chat whitelist, and retain distinct @mentions even when
   user and bot display names match. Full details in `SYNC-GUIDE.md` §8.
+
+### Fixed
+- **Feishu/Lark**: Restart the WebSocket client with bounded backoff after a temporary outage exhausts the SDK's reconnect attempts, so message reception can recover without restarting the daemon. Stop cancels recovery; permanent SDK client errors are not retried.
+- **OpenCode**: `opencode run` now gets `PWD` set to the project's `work_dir`. opencode takes its project directory from `$PWD`, so it used to work in cc-connect's own directory whenever that differed from `work_dir` (#2264).
+- **Feishu**: With `inbound_coalesce_window_ms` enabled, card callbacks (AskUserQuestion option clicks, permission and command buttons) are no longer merged with text sent inside the window, so an option click is answered as that option instead of as free text or being dropped. Text already buffered for the session is delivered before the callback.
+- **Feishu**: Replies to bot menu clicks now send `receive_id_type=open_id` instead of `chat_id`, so menu items no longer fail every reply with `invalid receive_id` (code 230001); the reply context rebuilt after a restart infers the same type from the session key (#2259).
+- **Feishu**: Report WebSocket disconnect and reconnect state to the engine, including shared connections, so health checks and recovery reflect the connection (#693).
 
 ### Added
 - **Feishu counts-only summary + cross-mode thinking-event footer (2026-11-14)**: Completed counts-only Rich Cards now use `Done · <short answer excerpt>` as their header, giving Feishu conversation lists a meaningful preview; running titles keep their event-driven elapsed time. The engine counts nonempty, non-placeholder `EventThinking` events regardless of `full`/`counts_only`/`legacy` display mode. New optional custom-footer variables `{{.ThinkingEvents}}` and `{{.ThinkingEventsText}}` (zero omitted, localized label) allow the event count to accompany existing tool counts. This is an event count, not a model reasoning-round count. Existing full/legacy rendering and tool progress semantics are preserved.
