@@ -104,13 +104,43 @@ legacy 本身没有 header，预览原本只能取正文首段（经常是无意
 
 header 拼摘要仍有独立价值，不要直接删除：用户点开卡片或浏览话题时，顶部标题是唯一能表达"这条是什么结论"的入口；卡片被截图转发后，summary 不随转发消息走，header 里的文字可能是唯一留存的结论。
 
+**header 归一化：摘要换成耗时（必须与 summary 同批实施）**
+
+既然 `config.summary` 接管了预览，header 就不再需要兼职，直接换成耗时这类元信息。改动只有两处：
+
+1. `core/engine.go:6755` 等终态构建调用，把耗时作为 `titleSuffix` 传入（现在传的是空字符串，所以 Done 只显示 `Done`）
+2. `platform/feishu/feishu.go:8838-8843`，Done 分支由拼 `richCardAnswerSummary(markdown)` 改为拼 `options[0].titleSuffix`
+
+预计效果：
+
+| 阶段 | `header.title` |
+|---|---|
+| 执行中（streaming） | `思考中… • 耗时 12 秒` |
+| 完成 | `Done · 44 秒` |
+| 失败 | `Error · 8 秒` |
+| 取消 | `Stopped · 15 秒` |
+
+不再包含 agent 名和正文摘要。
+
+**依赖关系（重要）**：header 改耗时与 summary 注入**必须同批上线**。只改 header 不改 summary，群聊预览会从「正文摘要」退化成「Done · 44 秒」，信息量反而比现在更少。只有 summary 先保证预览有结论，header 才能安全地退化为元信息。
+
+`richCardAnswerSummary()` 改造后没有调用点，但**不要删除**——`{{.Summary}}` 变量需要复用它。
+
+**实施顺序**
+
+1. 等待 `sync-upstream-1201` 完成收尾并合入（避免 `feishu.go` 二次冲突）
+2. 落地 `card_summary_template` 注入（三入口全覆盖）
+3. 同批改造 header：终态传耗时 + Done 分支拼 `titleSuffix`
+4. 验证矩阵：rich(full) / rich(counts_only) / legacy / 话题内回复，四种形态分别确认「预览显示 summary」且「header 显示状态 · 耗时」
+5. 回归 `go test ./platform/feishu ./core`
+
 **必须实测**：飞书流式模式下 summary 默认变为「生成中」，显式设置 content 是否被覆盖、结束后是否需补一次更新——只能真发卡片验证。
 
 **测试**：模板渲染单测（含渲染失败 fail-open 回退）、三种卡片 JSON 断言、`go test ./platform/feishu` 全包回归。
 
 **工作量**：约 200–300 行。
 
-**前置依赖（重要）**：正式工作区 HEAD 为 `8c5d4fe8`，而 worktree `.webcodex-worktrees/cc-connect-ba289db5` 的 `sync-upstream-1201` 对 `feishu.go` 有 1228 行未提交改动。现在在正式工作区改这块会与合入时的同步产生二次冲突。建议顺序：先完成上游同步收尾，再基于合并后基线实施本方案。
+**前置依赖（重要）**：正式工作区 HEAD 为 `8c5d4fe8`，而 worktree `.webcodex-worktrees/cc-connect-ba289db5` 的 `sync-upstream-1201` 对 `feishu.go` 有 1228 行未提交改动。现在在正式工作区改这块会与合入时的同步产生二次冲突，这是上面实施顺序第 1 步的由来。
 
 ## 2026-11-19：CodeBuddy ACP 权限模式切换（当前交接）
 
