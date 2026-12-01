@@ -31,6 +31,265 @@
   不混入 Summary/Header 新功能，不覆盖主工作区未提交改动或 backups/。
   本次提交只补验收文档，业务代码仍与已经部署的候选一致。
 
+## 2026-12-02：飞书卡片摘要（preview）取值链 — 实测结论
+
+### 结论
+
+飞书卡片在「会话列表 / 聊天栏预览 / 话题折叠卡片底部的最新回复预览」显示的文字，按以下优先级取值：
+
+1. `config.summary.content` — 显式设置，最高优先级，通吃上述所有预览位
+2. `header.title` — 卡片有标题组件时
+3. body 中**第一个文本节点** — 包括 `column_set` 里第一个 `div` 的文本；只取一个、不拼接
+4. 都没有 → 显示「卡片消息」
+
+例外：**话题折叠卡片顶部那行蓝标题**只取根卡片的 `header.title`，`config.summary` 不接管该位置。
+
+`config.summary` 只影响预览文字，不改变卡片内部的渲染结果。
+
+### 实测证据（2026-12-02，群里 7 组对照，消息已全部撤回）
+
+| 卡片形态 | 预览显示 |
+|---|---|
+| 有 header + summary | summary 内容 |
+| 有 header、无 summary | header.title |
+| 无 header，首元素 `column_set`（程小帮 / 用时 44 秒）+ 正文 | 仅「程小帮」——取第一个文本节点 |
+| 无 header，正文为第一个文本 | 正文 |
+| 话题内回复带 summary | summary 内容 |
+| 话题内回复有 header | header.title |
+| 无 header + summary（legacy 根消息与话题内回复） | summary 内容 |
+
+### 与现有实现的关系
+
+- `platform/feishu/feishu.go` 的 `marshalReplyCard` 与 `buildRichCardJSONBytes` 都**没有设置** `config.summary`。
+- `buildRichCardJSONBytes` 在 `countsOnly` 模式下把正文摘要拼进 `header.title`（`headerTitle = "Done · " + richCardAnswerSummary(markdown)`），所以群聊摘要显示的是正文——那是 header 被改写的结果，不是 summary。
+- **已知缺陷**：拼摘要仅有 `if countsOnly` 分支（`feishu.go:8838-8843`）。`rich_activity_mode = "full"` 时 Done 卡片的 `header.title` 只写 `Done`，群聊预览也就只有 `Done`，正文摘要完全丢失。legacy 走 body 首文本，反而正常。
+- 官方字段：`config.summary.content`，见 https://open.feishu.cn/document/feishu-cards/card-json-v2-structure
+
+### 待实施：卡片摘要自定义方案（2026-12-02 规划，未开工）
+
+**目标**：让卡片预览摘要可配置，不再依赖自动提取或被 `header.title` 改写。
+
+**现状**：三处卡片构建都没有写 `config.summary`。
+
+| 函数 | 位置 | 现有 config 字段 |
+|---|---|---|
+| `marshalReplyCard` | `platform/feishu/feishu.go:6061` | 仅 `width_mode` |
+| `buildRichCardJSONBytes` | `platform/feishu/feishu.go:8763` | `streaming_mode` / `update_multi` / `enable_forward_interaction` |
+| `buildProgressCardJSONFromPayload` | `platform/feishu/feishu.go:6541` | 仅 `wide_screen_mode` |
+
+唯一的间接控制是 `richCardAnswerSummary()` 把正文摘要拼进 `header.title`（仅 counts_only 模式），不是 summary。
+
+**方案选型**（推荐 B）
+
+| 方案 | 做法 | 影响面 |
+|---|---|---|
+| A | 改 `BuildRichCard` 签名加 summary 参数 | 改接口契约，3 个调用点 + 1 个实现 |
+| B（推荐） | 新增可选接口 `CardSummarySetter`，core 注入渲染闭包 | 与 `RichCardCountsRenderer` / `RichCardTextStreamer` 同模式，零破坏 |
+| C | 配置直接交给 platform 渲染 | platform 拿不到 Model/Elapsed 等 core 侧数据，不可行 |
+
+**配置项**（`[display]` 与 `[projects.display]` 均支持）
+
+```toml
+card_summary_template = "{{.Agent}} · {{.Summary}}"
+```
+
+- 变量：`{{.Agent}} {{.Model}} {{.Effort}} {{.Elapsed}} {{.FirstLine}} {{.Summary}} {{.Ctx}}`
+- `{{.Summary}}` 复用 `richCardAnswerSummary()`（跳过代码块/表格，截 28 字）
+- 不配置或空串 → 保持现状，不写 `config.summary`
+
+**注入点**
+
+```go
+// core/streaming.go 新增可选接口
+type CardSummarySetter interface {
+    SetCardSummaryRenderer(fn func(markdown string, streaming bool) string)
+}
+```
+
+core 在 `setDisplay` 之后解析模板并注入；feishu 在三个构建函数里统一调用，把结果写进 `config.summary.content`。
+
+注入范围**与 `card_mode` 解耦**，三个入口全覆盖：
+
+| 入口 | 覆盖的模式 |
+|---|---|
+| `marshalReplyCard` | legacy（默认） |
+| `buildRichCardJSONBytes` | rich（full / counts_only） |
+| `buildProgressCardJSONFromPayload` | 进度卡 |
+
+legacy 本身没有 header，预览原本只能取正文首段（经常是无意义的开场白），配置模板后可替换为规整文案，价值更明显。注意：**只有配置了模板才会改变预览**，未配置时 legacy 行为保持原样。
+
+**与现有 header 拼摘要的关系（职责拆分）**
+
+`buildRichCardJSONBytes` 现在把正文摘要拼进 `header.title`（`headerTitle = "Done · " + richCardAnswerSummary(markdown)`），注释写明目的是 "The title is also used as the Feishu conversation-list preview"——这是在 `config.summary` 缺失时的绕路方案。
+
+引入 summary 后职责拆分：
+
+| 位置 | 之前 | 之后 |
+|---|---|---|
+| `config.summary.content` | 不存在 | 预览文案，由 `card_summary_template` 控制 |
+| `header.title` | 状态 + 正文摘要（兼职预览） | 状态 + 简短标识（专职卡片内展示） |
+
+联动规则：**配置了 `card_summary_template` 时不再往 header 拼摘要**，避免同一段文案在预览和标题中重复；未配置时行为与现在完全一致，保证向后兼容。
+
+`richCardAnswerSummary()` 保留，供 `{{.Summary}}` 变量复用，仅调整调用位置。
+
+header 拼摘要仍有独立价值，不要直接删除：用户点开卡片或浏览话题时，顶部标题是唯一能表达"这条是什么结论"的入口；卡片被截图转发后，summary 不随转发消息走，header 里的文字可能是唯一留存的结论。
+
+**header 模板化：摘要换元信息（必须与 summary 同批实施）**
+
+不把 `Done · 摘要` 硬编码改成一两种固定格式，而是给 header 一个配置模板，与 `footer_template` 对称。用户可自行决定信息分布：header 放状态和耗时，footer 放 model/ctx/tools，或两边都放做强化。
+
+```toml
+[projects.display]
+card_header_template = "{{.StatusText}} · {{.Elapsed}}"
+footer_template      = "{{.Model}}{{if .Effort}} · {{.Effort}}{{end}} · ctx {{.Ctx}}%"
+```
+
+变量白名单（与 footer 共用 `footerTemplateData`，额外暴露两个）：
+
+| 变量 | 说明 |
+|---|---|
+| `{{.Status}}` | 状态枚举：done / error / stopped / working |
+| `{{.StatusText}}` | 已 i18n 的状态文案：Done / Error / 思考中… |
+| `{{.Elapsed}}` | 本轮耗时 |
+| `{{.Ctx}}` | 上下文占用百分比 |
+| `{{.Tools}}` / `{{.ToolCallsText}}` | 工具调用数 |
+| `{{.Thinking}}` / `{{.ThinkingEventsText}}` | 思考事件数 |
+| `{{.Model}}` / `{{.Effort}}` / `{{.Agent}}` | 模型与 Agent 信息 |
+
+**不做「只支持数值型变量」的裁剪版**：footer 已使用 Go `text/template`，解析、缓存、fail-open 都是现成的；阉割成 `{{.Elapsed}}` 硬替换反而要另写一套替换逻辑，还失去 `{{if}}` 条件能力（比如「有 ctx 才显示」）。正确的收敛方式是「完整模板 + 受控变量集」。
+
+三条硬约束：
+
+1. **长度限制**：渲染后按 rune 截断到 32（新增 `card_header_max_len`，默认 32）。手机端 header 宽度有限，把 model/ctx/tools 全塞进去会被截断得很难看。
+2. **状态色不受模板影响**：header 的 `template`（green/red/blue/grey）继续按 `CardStatus` 计算，模板只换文字，避免把红色错误卡写成绿色。
+3. **fail-open**：模板解析或渲染失败时回退到现有 `headerTitle`，不能让卡片发不出去。
+
+默认空串 = 完全走现有逻辑（`Done · 正文摘要` / `Done`），配置后才接管。
+
+`richCardAnswerSummary()` 在配置模板后没有调用点，保留供 `{{.Summary}}` 变量复用。
+
+**依赖关系（重要）**：header 模板化与 summary 注入**必须同批上线**。只改 header 不改 summary，群聊预览会从「正文摘要」退化成「Done · 44 秒」，信息量反而比现在更少。只有 summary 先保证预览有结论，header 才能安全地退化为元信息。
+
+**实施顺序**
+
+1. 上游同步已在 `sync-upstream-1201` 完成部署验收与提交（`5da10b7a`）；后续基于本次合并后的分支开发。
+2. 落地 `card_summary_template` 注入（三入口全覆盖）
+3. 落地 `card_header_template`：变量注入、32 字截断、fail-open；撤掉 Done 分支的 `richCardAnswerSummary` 硬编码
+4. 验证矩阵：rich(full) / rich(counts_only) / legacy / 话题内回复，四种形态分别确认「预览显示 summary」且「header 按模板渲染」
+5. 回归 `go test ./platform/feishu ./core`
+
+**必须实测**：飞书流式模式下 summary 默认变为「生成中」，显式设置 content 是否被覆盖、结束后是否需补一次更新——只能真发卡片验证。
+
+**测试**：模板渲染单测（含渲染失败 fail-open 回退）、三种卡片 JSON 断言、`go test ./platform/feishu` 全包回归。
+
+**工作量**：约 200–300 行。
+
+**前置依赖已解除（2026-12-02）**：上游同步已完成提交并推送 `5da10b7a`，本规划合入同步分支，主工作区本身暂未切换。后续实施前须在新基线上重新定位上述函数与行号；Summary/Header 尚未开工。
+
+## 2026-11-19：CodeBuddy ACP 权限模式切换（历史交接）
+
+### 当时运行状态（2026-11-19，不代表当前后端）
+
+- **项目**：tujia-feishu-hermes，通过共享 cc-connect 服务运行 CodeBuddy ACP。
+- **当前后端**：codebuddy。
+- **当前权限模式**：bypassPermissions。
+- **CodeBuddy 启动参数**：["--acp", "--permission-mode", "bypassPermissions"]。
+- **ACP 初始会话模式**：bypassPermissions（由 mode 字段在 session/new 后通过 session/set_mode 应用）。
+- **配置已持久化到两个位置**，两处必须保持一致：
+  1. ~/.cc-connect/config.toml：tujia-feishu-hermes 项目的 [projects.agent.options]。
+  2. ~/.cc-connect/acp-switch/tujia-feishu-hermes/state.json：profiles.codebuddy。
+- **备份**：~/.cc-connect/backups/codebuddy-bypass-permissions-20261119_104800/（切换前的 config.toml 与 codebuddy-state.json）。
+- **运行验证（2026-11-19 10:48）**：共享服务重启后 PID=33062；五个项目全部 platform ready；启动后 ERROR=0；cc-acp check codebuddy 的 ACP initialize PASS；cc-acp use qodercn --dry-run 能正确生成切换计划，未实际切换。
+- 本次只改了上述两份本机配置和本交接文档；未改 tools/cc-acp-switch.py，未修改其他项目、未提交、未 Push。
+
+### 两种模式的持久配置
+
+cc-acp 的 tools/cc-acp-switch.py 将 mode 纳入 Profile 字段（FIELDS），切换 Agent 时按 state.json 中目标 Profile 的值生成项目配置。因此，**只改 config.toml 或只改 state.json 都不正确**：两处不一致时，cc-acp 会以 ACP configuration modified outside switcher 拒绝继续切换。
+
+| 模式 | args | mode |
+|---|---|---|
+| bypassPermissions | ["--acp", "--permission-mode", "bypassPermissions"] | "bypassPermissions" |
+| 默认授权 | ["--acp"] | 删除该字段（不要写 "default"） |
+
+对应位置：
+
+- config.toml：在目标项目 [projects.agent.options] 中设置 args；bypassPermissions 时增加 mode = "bypassPermissions"，恢复默认时删除 mode。
+- state.json：在 profiles.codebuddy 中同步设置 args 和 mode；恢复默认时将 args 设为 ["--acp"] 并删除 mode。
+- 修改前必须备份两份文件；用临时文件 + 原子替换写入；修改后分别解析 TOML/JSON，并逐项确认两个 Profile 一致。保留 work_dir、reset_on_idle_mins 等不属于 Profile 的项目配置。
+
+### 如何在两种权限模式之间切换
+
+#### A. 只切换 CodeBuddy 权限，不更换 Agent
+
+当前 CodeBuddy 已经是活动后端。权限配置改变后，当前进程不会自动重读 config.toml，需要重启共享服务才能让新进程及新 ACP 会话使用新设置。
+
+1. 备份 config.toml 和 state.json。
+2. 按上表同步修改两个文件。
+3. 验证 TOML/JSON 可解析，且 profiles.codebuddy 的 cmd、args、extension、display_name、mode 与活动项目配置字段一致。
+4. 运行 ~/.local/bin/cc-acp check codebuddy。这只做 ACP initialize 探测，不创建聊天会话，也不单独证明权限行为。
+5. **确认全部五个项目都没有活动任务或 Cron 后**，再重启共享服务：
+
+   ~~~bash
+   launchctl kickstart -k "gui/$(id -u)/com.cc-connect.service"
+   ~~~
+
+6. 验证 cc-acp status、服务 PID、五个项目全部 platform ready，且启动后没有 ERROR；再检查配置仍一致。
+
+注意：当活动后端已经是 CodeBuddy 时，cc-acp use codebuddy --yes 会因 already using codebuddy 直接返回，不会应用权限配置变化，也不会重启；不要把它当作权限切换命令。
+
+#### B. 在 CodeBuddy 与 QoderCN 之间切换 Agent
+
+cc-acp 会从 Profile 读取目标 Agent 的启动参数和模式，并更新活动项目配置、保存/隔离 ACP 会话快照，再重启整个共享服务。CodeBuddy 的 bypassPermissions 保存在自己的 Profile 中，所以切到 QoderCN 再切回来会恢复该模式。
+
+~~~bash
+# 先查看状态和目标 Profile
+cc-acp status
+cc-acp list
+
+# CodeBuddy -> QoderCN：先预演，再确认执行
+cc-acp use qodercn --dry-run
+cc-acp use qodercn --yes
+
+# QoderCN -> CodeBuddy：先预演，再确认执行
+cc-acp use codebuddy --dry-run
+cc-acp use codebuddy --yes
+~~~
+
+--yes 只是确认“将重启整个 cc-connect 服务”，**不是活动任务安全检查，也不会自动等待任务完成**。每次真正切换前都必须自行检查全局空闲。切换器会创建事务备份并隔离会话快照；如切换失败，按它输出的事务目录和 cc-acp recover 流程处理，不要手动删除 pending.json。
+
+#### C. 仅临时切换当前 ACP 会话
+
+可以在飞书当前会话使用 /mode default 或 /mode bypassPermissions（以 CodeBuddy ACP 实际公布的模式列表为准）。这是当前 cc-connect 进程中的会话/Agent 模式选择，不等同于修改持久 Profile；服务重启后会按上述配置重新应用启动模式。
+
+### 共享服务重启安全门禁
+
+cc-connect 是五个项目共用的 LaunchAgent。重启会同时影响：
+
+- opencode-workspace
+- workspace
+- tujia-feishu-agent-claude
+- my-feishu-hermes-codex
+- tujia-feishu-hermes
+
+重启前必须确认：
+
+- 所有项目没有正在执行或排队的消息；每个已开始的 turn 都有对应的 turn complete 或明确取消终态。
+- 没有正在执行的 Cron（cron: executing job 与 cron: job completed 数量/任务对应）。
+- 最近一次完成之后没有新消息到达。
+- 五个项目当前均已 Ready。
+
+**cc-acp use ... --yes 本身不会做上述全局活跃任务保护。** 如果无法确认全局空闲，只能先保存配置和文档，不要重启；等任务完成后再执行。
+
+### 安全边界与回滚
+
+- CodeBuddy 本机 2.184.0 的 CLI Help 将 bypassPermissions 列为支持的权限模式；同时说明 HIGH/CRITICAL 风险操作仍可能要求确认。
+- 不要为了追求完全无人值守而额外设置 CODEBUDDY_IS_SANDBOX=1。该变量启用的是 isolated-sandbox full pass，风险边界不同，本次没有设置。
+- 恢复默认授权：将两处 args 改为 ["--acp"]，并从两处删除 mode 字段；备份后重启服务。不要只删除 CLI 参数或只改 mode。
+- 恢复 bypassPermissions：将两处 args 和 mode 按上表设置，然后在全局空闲门禁通过后重启。
+- cc-acp 的 CodeBuddy 内置默认预设仍是 ["--acp"]。这是有意保留的安全默认；当前 bypassPermissions 是本机 state.json 的持久 Profile 覆盖。**不要删除或重建 state.json**，否则可能回落到内置默认预设。
+- 已验证历史日志出现 acp: live mode applied mode=bypassPermissions，说明 ACP mode 字段曾被当前 CodeBuddy ACP 接受；CLI 参数则负责进程启动时的默认权限模式。
+
 ## 2026-11-13：当前上游同步（优先阅读）
 
 - **分支**：`sync-upstream-1113`，基于本地稳定定制分支
