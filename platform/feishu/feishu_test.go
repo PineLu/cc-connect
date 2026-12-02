@@ -19,6 +19,36 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
+func TestCardSummaryAndHeaderTemplatesRenderWithSafeFallback(t *testing.T) {
+	p := &Platform{}
+	p.SetCardTemplates("{{.Agent}}: {{.Summary}}", "{{.StatusText}} · 世界世界世界世界世界", 10)
+	card := p.BuildRichCardWithTemplateData(core.CardStatusDone, "", nil, "A useful answer", false, "", false, core.CardTemplateData{Agent: "Hermes"})
+	var decoded map[string]any
+	if err := json.Unmarshal([]byte(card), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	config := decoded["config"].(map[string]any)
+	if got := config["summary"].(map[string]any)["content"]; got != "Hermes: A useful answer" {
+		t.Fatalf("summary content = %q", got)
+	}
+	header := decoded["header"].(map[string]any)
+	if got := header["template"]; got != "green" {
+		t.Fatalf("done header color = %q, want green", got)
+	}
+	title := header["title"].(map[string]any)["content"].(string)
+	if got := len([]rune(title)); got > 10 {
+		t.Fatalf("header title rune length = %d, want <= 10: %q", got, title)
+	}
+
+	p.SetCardTemplates("{{.Missing.Method}}", "{{.Missing.Method}}", 32)
+	if got, ok := p.renderCardSummary("body"); ok || got != "" {
+		t.Fatalf("invalid summary execution = (%q, %v), want empty fallback", got, ok)
+	}
+	if got := p.renderCardHeader(cardTemplateData{StatusText: "Error"}, "Error"); got != "Error" {
+		t.Fatalf("invalid header execution = %q, want fallback", got)
+	}
+}
+
 func TestApplyCardLinks_NestedActionsPreserveOrder(t *testing.T) {
 	parts := []string{"按钮A", "按钮B"}
 	node := map[string]any{

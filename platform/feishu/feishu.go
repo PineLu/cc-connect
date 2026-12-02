@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	texttemplate "text/template"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -134,6 +135,7 @@ type replyContext struct {
 	bootstrapThread  bool
 	receiptEmoji     string // persistent reaction owned by the accepted-message callback
 	receiptMessageID string
+	templateData     *core.CardTemplateData
 	// receiveIDType selects which Feishu ID space chatID belongs to:
 	// "" or "chat_id" (default), "open_id", "union_id".
 	receiveIDType string
@@ -148,12 +150,13 @@ type replyResult struct {
 // core outbox (replyContext's fields are unexported, so it can't be marshaled
 // directly).
 type replyContextDTO struct {
-	MessageID       string `json:"message_id"`
-	ChatID          string `json:"chat_id"`
-	SessionKey      string `json:"session_key"`
-	ThreadID        string `json:"thread_id"`
-	ReplyInThread   bool   `json:"reply_in_thread"`
-	BootstrapThread bool   `json:"bootstrap_thread"`
+	MessageID       string                 `json:"message_id"`
+	ChatID          string                 `json:"chat_id"`
+	SessionKey      string                 `json:"session_key"`
+	ThreadID        string                 `json:"thread_id"`
+	ReplyInThread   bool                   `json:"reply_in_thread"`
+	BootstrapThread bool                   `json:"bootstrap_thread"`
+	TemplateData    *core.CardTemplateData `json:"template_data,omitempty"`
 }
 
 // EncodeReplyCtx implements core.ReplyContextCodec for durable redelivery.
@@ -169,6 +172,7 @@ func (p *Platform) EncodeReplyCtx(rctx any) ([]byte, error) {
 		ThreadID:        rc.threadID,
 		ReplyInThread:   rc.replyInThread,
 		BootstrapThread: rc.bootstrapThread,
+		TemplateData:    rc.templateData,
 	})
 }
 
@@ -185,6 +189,7 @@ func (p *Platform) DecodeReplyCtx(b []byte) (any, error) {
 		threadID:        d.ThreadID,
 		replyInThread:   d.ReplyInThread,
 		bootstrapThread: d.BootstrapThread,
+		templateData:    d.TemplateData,
 	}, nil
 }
 
@@ -225,6 +230,7 @@ type Platform struct {
 	progressStyle              string
 	useInteractiveCard         bool
 	streamingConfig            map[string]any
+	cardTemplates              atomic.Pointer[feishuCardTemplates]
 	self                       core.Platform
 	reactionEmoji              string
 	ackEmoji                   string
@@ -379,6 +385,127 @@ type Platform struct {
 	// When nil, defaults to fetchFreshTenantAccessToken. Indirected so unit
 	// tests can inject a stub without spinning up the full lark SDK.
 	fetchResourceToken func(ctx context.Context) (string, error)
+}
+
+type feishuCardTemplates struct {
+	summary *texttemplate.Template
+	header  *texttemplate.Template
+	maxLen  int
+}
+
+// SetCardTemplates compiles templates at configuration/reload time. Invalid
+// templates are disabled independently so existing card rendering remains a
+// safe fallback.
+func (p *Platform) SetCardTemplates(summaryTemplate, headerTemplate string, headerMaxLen int) {
+	cfg := &feishuCardTemplates{maxLen: headerMaxLen}
+	if cfg.maxLen <= 0 {
+		cfg.maxLen = 32
+	}
+	if strings.TrimSpace(summaryTemplate) != "" {
+		if parsed, err := texttemplate.New("feishu-card-summary").Parse(summaryTemplate); err == nil {
+			cfg.summary = parsed
+		} else {
+			slog.Warn("feishu: invalid card summary template; keeping automatic preview", "error", err)
+		}
+	}
+	if strings.TrimSpace(headerTemplate) != "" {
+		if parsed, err := texttemplate.New("feishu-card-header").Parse(headerTemplate); err == nil {
+			cfg.header = parsed
+		} else {
+			slog.Warn("feishu: invalid card header template; keeping default header", "error", err)
+		}
+	}
+	p.cardTemplates.Store(cfg)
+}
+
+func (p *Platform) CardTemplatesEnabled() bool {
+	cfg := p.cardTemplates.Load()
+	return cfg != nil && (cfg.summary != nil || cfg.header != nil)
+}
+
+func (p *Platform) WithCardTemplateData(rctx any, data core.CardTemplateData) any {
+	rc, ok := rctx.(replyContext)
+	if !ok {
+		return rctx
+	}
+	rc.templateData = &data
+	return rc
+}
+
+func replyCardTemplateData(ctx context.Context, rc replyContext) core.CardTemplateData {
+	if data, ok := core.CardTemplateDataFromContext(ctx); ok {
+		return data
+	}
+	if rc.templateData != nil {
+		return *rc.templateData
+	}
+	return core.CardTemplateData{}
+}
+
+type cardTemplateData struct {
+	Agent, Model, Effort, Elapsed, FirstLine, Summary, Ctx string
+	Status, StatusText, Tools, ToolCallsText               string
+	Thinking, ThinkingEvents, ThinkingEventsText           string
+	lang                                                   core.Language
+}
+
+func newCardTemplateData(data core.CardTemplateData, markdown string) cardTemplateData {
+	line := firstCardTextLine(markdown)
+	return cardTemplateData{
+		Agent: data.Agent, Model: data.Model, Effort: data.Effort, Ctx: data.Ctx, Elapsed: data.Elapsed, lang: data.Lang,
+		FirstLine: line, Summary: shortCardSummary(line),
+		Tools: formatCardCount(data.ToolCalls), Thinking: formatCardCount(data.ThinkingEvents),
+		ThinkingEvents: formatCardCount(data.ThinkingEvents), ToolCallsText: data.ToolCallsText, ThinkingEventsText: data.ThinkingEventsText,
+	}
+}
+
+func (p *Platform) renderCardSummary(markdown string) (string, bool) {
+	return renderCardSummaryWithConfig(p.cardTemplates.Load(), newCardTemplateData(core.CardTemplateData{}, markdown))
+}
+
+func renderCardSummaryWithConfig(cfg *feishuCardTemplates, data cardTemplateData) (string, bool) {
+	if cfg == nil || cfg.summary == nil {
+		return "", false
+	}
+	var out strings.Builder
+	if err := cfg.summary.Execute(&out, data); err != nil {
+		slog.Warn("feishu: card summary template execution failed; keeping automatic preview", "error", err)
+		return "", false
+	}
+	value := normalizeCardTemplateText(out.String())
+	return value, value != ""
+}
+
+func (p *Platform) renderCardHeader(data cardTemplateData, fallback string) string {
+	return renderCardHeaderWithConfig(p.cardTemplates.Load(), data, fallback)
+}
+
+func renderCardHeaderWithConfig(cfg *feishuCardTemplates, data cardTemplateData, fallback string) string {
+	if cfg == nil || cfg.header == nil {
+		return fallback
+	}
+	var out strings.Builder
+	if err := cfg.header.Execute(&out, data); err != nil {
+		slog.Warn("feishu: card header template execution failed; keeping default header", "error", err)
+		return fallback
+	}
+	value := normalizeCardTemplateText(out.String())
+	if value == "" {
+		return fallback
+	}
+	runes := []rune(value)
+	if cfg.maxLen > 0 && len(runes) > cfg.maxLen {
+		value = string(runes[:cfg.maxLen])
+	}
+	return value
+}
+
+func firstCardTextLine(markdown string) string {
+	return richCardTextLine(markdown)
+}
+
+func normalizeCardTemplateText(value string) string {
+	return strings.Join(strings.Fields(value), " ")
 }
 
 // defaultImageBatchWindow is the quiet period after the last image in a
@@ -4743,12 +4870,135 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 
 	content = p.resolveMentionsInContent(ctx, rc.chatID, content)
 	msgType, msgBody := buildReplyContent(content)
+	if msgType == larkim.MsgTypeInteractive && !isCardJSON(content) {
+		msgBody = p.addCardSummary(msgBody, content, replyCardTemplateData(ctx, rc))
+	}
 
 	if !p.shouldUseThreadOrReplyAPI(rc) {
 		return p.sendNewMessageToChat(ctx, rc, msgType, msgBody)
 	}
 	_, err := p.replyMessage(ctx, rc, msgType, msgBody)
 	return err
+}
+
+// applyCardTemplates uses one immutable template configuration per frame.
+func (p *Platform) addCardSummary(cardJSON, source string, metadata core.CardTemplateData) string {
+	cfg := p.cardTemplates.Load()
+	if cfg == nil || (cfg.summary == nil && cfg.header == nil) {
+		return cardJSON
+	}
+	markdown := source
+	if payload, ok := core.ParseProgressCardPayload(source); ok {
+		if summary, ok := renderProgressCardSummary(cfg, payload, metadata); ok {
+			return applySummaryToJSON(cardJSON, summary)
+		}
+		return cardJSON
+	}
+
+	if strings.HasPrefix(source, core.ProgressCardPayloadPrefix) {
+		markdown = ""
+	}
+	return applyCardTemplatesToJSON(cardJSON, cfg, newCardTemplateData(metadata, markdown), "", false)
+}
+
+func renderProgressCardSummary(cfg *feishuCardTemplates, payload *core.ProgressCardPayload, metadata core.CardTemplateData) (string, bool) {
+	if cfg == nil || cfg.summary == nil {
+		return "", false
+	}
+	lines := append([]string(nil), payload.Entries...)
+	for _, item := range payload.Items {
+		if strings.TrimSpace(item.Text) != "" {
+			lines = append(lines, item.Text)
+		}
+	}
+	if metadata.Agent == "" {
+		metadata.Agent = payload.Agent
+	}
+	return renderCardSummaryWithConfig(cfg, newCardTemplateData(metadata, strings.Join(lines, "\n")))
+}
+
+func applySummaryToJSON(cardJSON, summary string) string {
+	var card map[string]any
+	if json.Unmarshal([]byte(cardJSON), &card) != nil {
+		return cardJSON
+	}
+	config, _ := card["config"].(map[string]any)
+	if config == nil {
+		config = make(map[string]any)
+		card["config"] = config
+	}
+	config["summary"] = map[string]any{"content": summary}
+	if encoded, err := json.Marshal(card); err == nil {
+		return string(encoded)
+	}
+	return cardJSON
+}
+
+func cardTemplateStatus(data cardTemplateData, status core.CardStatus, fallback string) cardTemplateData {
+	data.Status, data.StatusText = string(status), fallback
+	var key core.MsgKey
+	switch status {
+	case core.CardStatusThinking, core.CardStatusWorking:
+		data.Status = "working"
+		key = core.MsgCardStatusWorking
+	case core.CardStatusDone:
+		key = core.MsgCardStatusDone
+	case core.CardStatusStopped:
+		key = core.MsgCardStatusStopped
+	case core.CardStatusError:
+		key = core.MsgCardStatusError
+	}
+	if key != "" {
+		lang := data.lang
+		if lang == "" {
+			lang = core.LangEnglish
+		}
+		data.StatusText = core.NewI18n(lang).T(key)
+	}
+	return data
+}
+
+// Preserve a valid automatic preview when the configured summary fails or is
+// empty: a custom header must not take away the previous preview text.
+func applyCardTemplatesToJSON(cardJSON string, cfg *feishuCardTemplates, data cardTemplateData, status core.CardStatus, renderHeader bool) string {
+	if cfg == nil || (cfg.summary == nil && cfg.header == nil) {
+		return cardJSON
+	}
+	var card map[string]any
+	if json.Unmarshal([]byte(cardJSON), &card) != nil {
+		return cardJSON
+	}
+	summary, hasSummary := renderCardSummaryWithConfig(cfg, data)
+	if renderHeader && cfg.header != nil {
+		header, _ := card["header"].(map[string]any)
+		title, _ := header["title"].(map[string]any)
+		if title != nil {
+			fallback, _ := title["content"].(string)
+			rendered := renderCardHeaderWithConfig(cfg, cardTemplateStatus(data, status, fallback), fallback)
+			if rendered != fallback {
+				title["content"] = rendered
+				if !hasSummary {
+					summary = fallback
+					if summary == "" {
+						summary = data.Summary
+					}
+					hasSummary = summary != ""
+				}
+			}
+		}
+	}
+	if hasSummary {
+		config, _ := card["config"].(map[string]any)
+		if config == nil {
+			config = make(map[string]any)
+			card["config"] = config
+		}
+		config["summary"] = map[string]any{"content": summary}
+	}
+	if encoded, err := json.Marshal(card); err == nil {
+		return string(encoded)
+	}
+	return cardJSON
 }
 
 // Send sends a message. When the original message ID is available, the message
@@ -4766,6 +5016,9 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 
 	content = p.resolveMentionsInContent(ctx, rc.chatID, content)
 	msgType, msgBody := buildReplyContent(content)
+	if msgType == larkim.MsgTypeInteractive && !isCardJSON(content) {
+		msgBody = p.addCardSummary(msgBody, content, replyCardTemplateData(ctx, rc))
+	}
 	return p.sendNewMessageToChat(ctx, rc, msgType, msgBody)
 }
 
@@ -4793,6 +5046,7 @@ func (p *Platform) SendWithStatusFooter(ctx context.Context, rctx any, content, 
 	processedBody := sanitizeMarkdownURLs(preprocessFeishuMarkdown(content))
 	processedFooter := sanitizeMarkdownURLs(preprocessFeishuMarkdown(footer))
 	cardJSON := buildCardJSONWithStatusFooter(processedBody, processedFooter)
+	cardJSON = p.addCardSummary(cardJSON, content, replyCardTemplateData(ctx, rc))
 
 	if p.shouldUseThreadOrReplyAPI(rc) {
 		_, err := p.replyMessage(ctx, rc, larkim.MsgTypeInteractive, cardJSON)
@@ -6684,19 +6938,17 @@ func (p *Platform) ChannelKeyFromSessionKey(sessionKey string) (string, bool) {
 // Entity failed → fallback), in which case streamRichCardText must NOT be
 // called and the engine falls back to full-card Patch via UpdateMessage.
 type feishuPreviewHandle struct {
-	mu          sync.Mutex
-	messageID   string
-	chatID      string
-	cardID      string // cardkit-v1 entity id (empty = no streaming text path)
-	sequence    int    // cardkit-v1 streaming text monotonic counter (++ before use; first call = 1)
-	status      core.CardStatus
-	lastContent string
-
-	// lastCardBody / lastCardFooter cache the last (body, footer) pair rendered
-	// via UpdateMessageWithStatusFooter so an identical repeat can be skipped.
-	// See UpdateMessageWithStatusFooter idempotency guard.
-	lastCardBody   string
-	lastCardFooter string
+	mu           sync.Mutex
+	messageID    string
+	chatID       string
+	cardID       string // cardkit-v1 entity id (empty = no streaming text path)
+	sequence     int    // cardkit-v1 streaming text monotonic counter (++ before use; first call = 1)
+	status       core.CardStatus
+	lastContent  string
+	templateData core.CardTemplateData
+	// lastRenderedCard holds the last successfully rendered full card when
+	// deduplication is enabled. Partial updates invalidate this snapshot.
+	lastRenderedCard string
 	// progress is what a progress card sent as a card entity shows, so a
 	// refresh updates it in place (progress_card_entity.go); nil otherwise.
 	progressMu sync.Mutex
@@ -7182,7 +7434,8 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 	} else if payload, ok := core.ParseProgressCardPayload(content); ok && len(normalizeProgressItems(payload)) > 0 {
 		// Sent as a card entity so refreshes update it in place and keep the
 		// panels the reader opened (progress_card_entity.go).
-		progress, cardJSON = newProgressCard(payload)
+		summary, _ := renderProgressCardSummary(p.cardTemplates.Load(), payload, replyCardTemplateData(ctx, rc))
+		progress, cardJSON = newProgressCard(payload, summary)
 		if id, err := p.createCardEntity(ctx, cardJSON); err == nil {
 			cardID = id
 			sendContent = fmt.Sprintf(`{"type":"card","data":{"card_id":"%s"}}`, id)
@@ -7194,6 +7447,7 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 		}
 	} else {
 		cardJSON = buildPreviewCardJSON(content)
+		cardJSON = p.addCardSummary(cardJSON, content, replyCardTemplateData(ctx, rc))
 		sendContent = cardJSON
 	}
 
@@ -7256,7 +7510,11 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 		return nil, fmt.Errorf("%s: send preview: no message ID returned", p.tag())
 	}
 
-	return &feishuPreviewHandle{messageID: msgID, chatID: chatID, cardID: cardID, progress: progress}, nil
+	h := &feishuPreviewHandle{messageID: msgID, chatID: chatID, cardID: cardID, progress: progress, templateData: replyCardTemplateData(ctx, rc)}
+	if p.CardTemplatesEnabled() {
+		h.lastRenderedCard = cardJSON
+	}
+	return h, nil
 }
 
 // createCardEntity calls the cardkit-v1 Create Card Entity API
@@ -7360,6 +7618,7 @@ func (p *Platform) StreamRichCardText(ctx context.Context, previewHandle any, fu
 		}
 		return fmt.Errorf("%s: %w", p.tag(), err)
 	}
+	h.lastRenderedCard = ""
 	return nil
 }
 
@@ -7404,16 +7663,14 @@ func (p *Platform) UpdateMessage(ctx context.Context, previewHandle any, content
 		}
 		cardJSON = buildCardJSON(sanitizeMarkdownURLs(processed))
 	}
+	metadata := h.cardTemplateSnapshot(ctx)
+	if !isCardJSON(content) {
+		cardJSON = p.addCardSummary(cardJSON, content, metadata)
+	}
 	// Route card-entity-bound messages to cardkit-v1 full-card update API.
 	// Im.Message.Patch on entity-referenced messages is silently no-op for the
 	// card body / header — only inline card JSON messages can be patched that way.
-	h.mu.Lock()
-	cardID := h.cardID
-	h.mu.Unlock()
-	if cardID != "" {
-		return p.updateCardEntity(ctx, h, cardJSON)
-	}
-	return p.patchCardMessage(ctx, h.messageID, cardJSON)
+	return p.replacePreviewCard(ctx, h, cardJSON, p.CardTemplatesEnabled())
 }
 
 // UpdateMessageWithStatusFooter implements core.StatusFooterUpdater: edit an
@@ -7437,32 +7694,46 @@ func (p *Platform) UpdateMessageWithStatusFooter(ctx context.Context, previewHan
 	processedBody := sanitizeMarkdownURLs(preprocessFeishuMarkdown(content))
 	processedFooter := sanitizeMarkdownURLs(preprocessFeishuMarkdown(footer))
 
-	// Idempotency guard: if the exact same (body, footer) pair was already
-	// rendered to this preview card, skip the redundant Patch. The streaming
-	// preview already delivered the final body via UpdateMessage; the only
-	// remaining work is appending the footer. When the body hasn't changed
-	// since that last render, re-patching the identical card makes Feishu
-	// re-render the footer element, which the UI shows as a duplicate
-	// status-footer line (the "double-print" symptom). Tracking the last
-	// rendered pair and short-circuiting identical updates fixes it while
-	// keeping the status footer visible.
+	// Compare the actual rendered card: equal body/footer may have a new
+	// template, model, or context snapshot. Cache only after successful send.
+	cardJSON := buildCardJSONWithStatusFooter(processedBody, processedFooter)
+	cardJSON = p.addCardSummary(cardJSON, content, h.cardTemplateSnapshot(ctx))
+	return p.replacePreviewCard(ctx, h, cardJSON, true)
+}
+
+func (h *feishuPreviewHandle) cardTemplateSnapshot(ctx context.Context) core.CardTemplateData {
 	h.mu.Lock()
-	lastBody, lastFooter := h.lastCardBody, h.lastCardFooter
-	h.lastCardBody = processedBody
-	h.lastCardFooter = processedFooter
+	defer h.mu.Unlock()
+	if data, ok := core.CardTemplateDataFromContext(ctx); ok {
+		h.templateData = data
+	}
+	return h.templateData
+}
+
+func (p *Platform) replacePreviewCard(ctx context.Context, h *feishuPreviewHandle, cardJSON string, deduplicate bool) error {
+	h.mu.Lock()
 	cardID := h.cardID
+	same := deduplicate && h.lastRenderedCard == cardJSON
 	h.mu.Unlock()
-	if processedBody == lastBody && processedFooter == lastFooter {
-		slog.Debug("feishu: UpdateMessageWithStatusFooter skipped (body+footer unchanged)",
-			"body_len", len(processedBody), "footer_len", len(processedFooter))
+	if same {
 		return nil
 	}
-	cardJSON := buildCardJSONWithStatusFooter(processedBody, processedFooter)
-	// Same card-entity routing as UpdateMessage above.
+	var err error
 	if cardID != "" {
-		return p.updateCardEntity(ctx, h, cardJSON)
+		err = p.updateCardEntity(ctx, h, cardJSON)
+	} else {
+		err = p.patchCardMessage(ctx, h.messageID, cardJSON)
 	}
-	return p.patchCardMessage(ctx, h.messageID, cardJSON)
+	if err == nil {
+		h.mu.Lock()
+		if deduplicate {
+			h.lastRenderedCard = cardJSON
+		} else {
+			h.lastRenderedCard = ""
+		}
+		h.mu.Unlock()
+	}
+	return err
 }
 
 func (p *Platform) patchCardMessage(ctx context.Context, messageID, cardJSON string) error {
@@ -9415,6 +9686,8 @@ var richCardSummaryLinkRE = regexp.MustCompile(`!?\[([^\]]+)\]\([^)]+\)`)
 
 type richCardOptions struct {
 	streamingConfig map[string]any
+	cardTemplates   *feishuCardTemplates
+	metadata        core.CardTemplateData
 	countsOnly      bool
 	thinkingEvents  int
 	toolCalls       int
@@ -9428,7 +9701,7 @@ func buildRichCard(status core.CardStatus, _ string, steps []core.ToolStep, mark
 	b, err := buildRichCardJSONBytes(status, steps, markdown, streaming, statusFooter, options...)
 	if err != nil {
 		slog.Debug("feishu: build rich card marshal failed, fallback to basic card", "error", err)
-		return buildCardJSONWithStatus(markdown, status)
+		return richCardFallback(markdown, status, options...)
 	}
 	if len(b) <= maxRichCardJSONBytes {
 		return string(b)
@@ -9464,11 +9737,32 @@ func buildRichCard(status core.CardStatus, _ string, steps []core.ToolStep, mark
 		fallbackMarkdown = compactRichFallbackMarkdown(steps)
 	}
 	slog.Debug("feishu: rich card exceeds size limit, fallback to compact markdown card", "size", len(b))
-	return buildCardJSONWithStatus(fallbackMarkdown, status)
+	return richCardFallback(fallbackMarkdown, status, options...)
+}
+
+func richCardFallback(markdown string, status core.CardStatus, options ...richCardOptions) string {
+	cardJSON := buildCardJSONWithStatus(markdown, status)
+	if len(options) == 0 {
+		return cardJSON
+	}
+	return applyCardTemplatesToJSON(cardJSON, options[0].cardTemplates, newCardTemplateData(options[0].metadata, markdown), status, true)
 }
 
 func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markdown string, streaming bool, statusFooter string, options ...richCardOptions) ([]byte, error) {
 	countsOnly := len(options) > 0 && options[0].countsOnly
+	var templates *feishuCardTemplates
+	if len(options) > 0 {
+		templates = options[0].cardTemplates
+	}
+	metadata := core.CardTemplateData{}
+	if len(options) > 0 {
+		metadata = options[0].metadata
+	}
+	var data cardTemplateData
+	if templates != nil && (templates.summary != nil || templates.header != nil) {
+		data = newCardTemplateData(metadata, markdown)
+	}
+	summary, hasSummary := renderCardSummaryWithConfig(templates, data)
 	panelMaps := make([]map[string]any, 0, 2)
 	if !countsOnly {
 		reasoningSteps, toolSteps := splitRichStepsByLane(steps)
@@ -9543,7 +9837,7 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 	case core.CardStatusDone:
 		headerTemplate = "green"
 		headerTitle = "Done"
-		if countsOnly {
+		if countsOnly && !hasSummary {
 			if summary := richCardAnswerSummary(markdown); summary != "" {
 				headerTitle += " · " + summary
 			}
@@ -9564,6 +9858,13 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 	if countsOnly && streaming && len(options) > 0 && options[0].titleSuffix != "" {
 		headerTitle += " • " + options[0].titleSuffix
 	}
+	data = cardTemplateStatus(data, status, headerTitle)
+	renderedHeader := renderCardHeaderWithConfig(templates, data, headerTitle)
+	if renderedHeader != headerTitle && !hasSummary {
+		summary = headerTitle
+		hasSummary = summary != ""
+	}
+	headerTitle = renderedHeader
 
 	card := map[string]any{
 		"schema": "2.0",
@@ -9578,6 +9879,9 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 		},
 		"body": map[string]any{"elements": elements},
 	}
+	if hasSummary {
+		card["config"].(map[string]any)["summary"] = map[string]any{"content": summary}
+	}
 
 	if streaming && len(options) > 0 && len(options[0].streamingConfig) > 0 {
 		card["config"].(map[string]any)["streaming_config"] = options[0].streamingConfig
@@ -9585,11 +9889,27 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 	return json.Marshal(card)
 }
 
-// richCardAnswerSummary produces a short, plain-text completion title. The
-// title is also used as the Feishu conversation-list preview, so skip tables
-// and fenced code rather than displaying Markdown syntax or raw commands.
+func formatCardCount(value int) string {
+	if value <= 0 {
+		return ""
+	}
+	return strconv.Itoa(value)
+}
+
+// richCardAnswerSummary produces a short, plain-text completion title.
 func richCardAnswerSummary(markdown string) string {
-	const maxRunes = 28
+	return shortCardSummary(richCardTextLine(markdown))
+}
+
+func shortCardSummary(line string) string {
+	runes := []rune(line)
+	if len(runes) > 28 {
+		return string(runes[:28]) + "…"
+	}
+	return line
+}
+
+func richCardTextLine(markdown string) string {
 	inFence := false
 	for _, line := range strings.Split(markdown, "\n") {
 		line = strings.TrimSpace(line)
@@ -9611,10 +9931,6 @@ func richCardAnswerSummary(markdown string) string {
 		line = strings.Join(strings.Fields(line), " ")
 		if line == "" || strings.HasPrefix(line, "---") {
 			continue
-		}
-		runes := []rune(line)
-		if len(runes) > maxRunes {
-			return string(runes[:maxRunes]) + "…"
 		}
 		return line
 	}
@@ -9739,18 +10055,28 @@ func markdownTableSplitPoint(md string, matches []markdownTextMatch, i int) int 
 // statusFooter (multi-line, '\n'-separated) and passes it through; the renderer
 // splits it back into one dim notation block per line.
 func (p *Platform) BuildRichCard(status core.CardStatus, title string, steps []core.ToolStep, markdown string, streaming bool, statusFooter string) string {
-	return buildRichCard(status, title, steps, markdown, streaming, statusFooter, richCardOptions{streamingConfig: p.streamingConfig})
+	data := core.CardTemplateData{}
+	for _, step := range steps {
+		if step.Kind == core.ToolStepKindThinking {
+			data.ThinkingEvents++
+		} else {
+			data.ToolCalls++
+		}
+	}
+	return p.BuildRichCardWithTemplateData(status, title, steps, markdown, streaming, statusFooter, false, data)
 }
 
-// BuildRichCardCounts implements core.RichCardCountsRenderer. It renders only
-// event counts while the turn runs and removes the activity row on completion.
 func (p *Platform) BuildRichCardCounts(status core.CardStatus, title string, thinkingEvents, toolCalls int, markdown string, streaming bool, statusFooter string) string {
-	return buildRichCard(status, title, nil, markdown, streaming, statusFooter, richCardOptions{
-		streamingConfig: p.streamingConfig,
-		countsOnly:      true,
-		thinkingEvents:  thinkingEvents,
-		toolCalls:       toolCalls,
-		titleSuffix:     title,
+	return p.BuildRichCardWithTemplateData(status, title, nil, markdown, streaming, statusFooter, true, core.CardTemplateData{ToolCalls: toolCalls, ThinkingEvents: thinkingEvents})
+}
+
+func (p *Platform) BuildRichCardWithTemplateData(status core.CardStatus, title string, steps []core.ToolStep, markdown string, streaming bool, statusFooter string, countsOnly bool, data core.CardTemplateData) string {
+	if countsOnly {
+		steps = nil
+	}
+	return buildRichCard(status, title, steps, markdown, streaming, statusFooter, richCardOptions{
+		streamingConfig: p.streamingConfig, cardTemplates: p.cardTemplates.Load(), metadata: data,
+		countsOnly: countsOnly, thinkingEvents: data.ThinkingEvents, toolCalls: data.ToolCalls, titleSuffix: title,
 	})
 }
 
@@ -9771,7 +10097,51 @@ func (p *Platform) SetPreviewStatus(previewHandle any, status core.CardStatus) {
 	h.mu.Lock()
 	h.status = status
 	lastContent := h.lastContent
+	lastCard := h.lastRenderedCard
+	metadata := h.templateData
 	h.mu.Unlock()
+
+	if p.CardTemplatesEnabled() {
+		// A partial update may have invalidated the full-card snapshot.
+		// Do not overwrite live content with an outdated card.
+		if lastCard == "" {
+			return
+		}
+		var card map[string]any
+		if json.Unmarshal([]byte(lastCard), &card) != nil {
+			return
+		}
+		header, _ := card["header"].(map[string]any)
+		if header == nil {
+			return
+		}
+		title, _ := header["title"].(map[string]any)
+		if title == nil {
+			return
+		}
+		switch status {
+		case core.CardStatusDone:
+			header["template"] = "green"
+		case core.CardStatusError:
+			header["template"] = "red"
+		case core.CardStatusStopped:
+			header["template"] = "grey"
+		default:
+			header["template"] = "blue"
+		}
+		fallback, _ := title["content"].(string)
+		title["content"] = renderCardHeaderWithConfig(p.cardTemplates.Load(), cardTemplateStatus(newCardTemplateData(metadata, ""), status, fallback), fallback)
+		b, err := json.Marshal(card)
+		if err != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := p.replacePreviewCard(ctx, h, string(b), true); err != nil {
+			slog.Debug("feishu: set preview status patch failed", "error", err)
+		}
+		return
+	}
 
 	if lastContent == "" {
 		return
@@ -9793,5 +10163,9 @@ func (p *Platform) SetPreviewStatus(previewHandle any, status core.CardStatus) {
 	}
 	if !resp.Success() {
 		slog.Debug("feishu: set preview status patch failed", "code", resp.Code, "msg", resp.Msg)
+		return
 	}
+	h.mu.Lock()
+	h.lastRenderedCard = ""
+	h.mu.Unlock()
 }

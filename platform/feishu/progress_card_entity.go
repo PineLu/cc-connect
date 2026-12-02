@@ -86,7 +86,7 @@ type progressRow struct {
 	body string // the row JSON without its element_id
 }
 
-func newProgressCardView(payload *core.ProgressCardPayload) progressCardView {
+func newProgressCardView(payload *core.ProgressCardPayload, summary ...string) progressCardView {
 	items := normalizeProgressItems(payload)
 	agent := progressAgentLabel(payload.Agent)
 	title, template, footer := progressStateMeta(payload.State, payload.Lang, agent)
@@ -96,6 +96,9 @@ func newProgressCardView(payload *core.ProgressCardPayload) progressCardView {
 			"content": fmt.Sprintf("<font color='%s'>**%s**</font>", template, title),
 		},
 		summary: title,
+	}
+	if len(summary) > 0 && summary[0] != "" {
+		view.summary = summary[0]
 	}
 	if payload.Truncated {
 		text := "Showing latest updates only."
@@ -175,8 +178,8 @@ func (m *progressCardModel) newPanel(i int, lv progressLaneView) (progressLaneMo
 
 // newProgressCard draws the whole card for its first send and returns what it
 // shows.
-func newProgressCard(payload *core.ProgressCardPayload) (*progressCardModel, string) {
-	view := newProgressCardView(payload)
+func newProgressCard(payload *core.ProgressCardPayload, summary ...string) (*progressCardModel, string) {
+	view := newProgressCardView(payload, summary...)
 	m := &progressCardModel{
 		status:  progressElementJSON(view.status),
 		summary: view.summary,
@@ -219,8 +222,8 @@ func newProgressCard(payload *core.ProgressCardPayload) (*progressCardModel, str
 // progressCardUpdate turns the card m shows into the one payload draws: the
 // batch_update actions to send and what the card shows afterwards. Panels that
 // stay are never re-sent, so the client keeps them open or closed.
-func progressCardUpdate(m *progressCardModel, payload *core.ProgressCardPayload) ([]map[string]any, *progressCardModel) {
-	view := newProgressCardView(payload)
+func progressCardUpdate(m *progressCardModel, payload *core.ProgressCardPayload, summary ...string) ([]map[string]any, *progressCardModel) {
+	view := newProgressCardView(payload, summary...)
 	next := &progressCardModel{
 		status:    progressElementJSON(view.status),
 		summary:   view.summary,
@@ -378,7 +381,8 @@ func (p *Platform) updateProgressCardEntity(ctx context.Context, h *feishuPrevie
 	if h.progress == nil {
 		return false, nil
 	}
-	actions, next := progressCardUpdate(h.progress, payload)
+	summary, _ := renderProgressCardSummary(p.cardTemplates.Load(), payload, h.cardTemplateSnapshot(ctx))
+	actions, next := progressCardUpdate(h.progress, payload, summary)
 	if len(actions) == 0 {
 		return true, nil
 	}
@@ -394,14 +398,19 @@ func (p *Platform) updateProgressCardEntity(ctx context.Context, h *feishuPrevie
 		}
 		// Keep the card right even though open panels close.
 		slog.Warn(p.tag()+": progress card in-place update rejected, replacing the card", "message_id", h.messageID, "error", err)
-		model, cardJSON := newProgressCard(payload)
+		model, cardJSON := newProgressCard(payload, summary)
 		if err := p.updateCardEntity(ctx, h, cardJSON); err != nil {
 			return true, err
 		}
 		h.progress = model
-		return true, nil
+	} else {
+		h.progress = next
 	}
-	h.progress = next
+	// The progress model now represents the current card; an earlier
+	// full-card snapshot can no longer be used for deduplication.
+	h.mu.Lock()
+	h.lastRenderedCard = ""
+	h.mu.Unlock()
 	return true, nil
 }
 

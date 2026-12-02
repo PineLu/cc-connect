@@ -219,9 +219,12 @@ const (
 
 // DisplayConfig controls how intermediate messages (thinking, tool output) are shown.
 type DisplayConfig struct {
-	Mode                 *string `toml:"mode"`                   // "full" (default), "compact", or "quiet"
-	CardMode             *string `toml:"card_mode"`              // "legacy" (default) or "rich" (Card 2.0 Feishu)
-	RichActivityMode     *string `toml:"rich_activity_mode"`     // "full" (default) or "counts_only" for active rich cards
+	Mode                 *string `toml:"mode"`               // "full" (default), "compact", or "quiet"
+	CardMode             *string `toml:"card_mode"`          // "legacy" (default) or "rich" (Card 2.0 Feishu)
+	RichActivityMode     *string `toml:"rich_activity_mode"` // "full" (default) or "counts_only" for active rich cards
+	CardSummaryTemplate  *string `toml:"card_summary_template,omitempty"`
+	CardHeaderTemplate   *string `toml:"card_header_template,omitempty"`
+	CardHeaderMaxLen     *int    `toml:"card_header_max_len,omitempty"`
 	ThinkingMessages     *bool   `toml:"thinking_messages"`      // whether thinking messages are shown; default true
 	ThinkingMaxLen       *int    `toml:"thinking_max_len"`       // max chars for thinking messages; 0 = no truncation; default 300
 	ToolMaxLen           *int    `toml:"tool_max_len"`           // max chars for tool use messages; 0 = no truncation; default 500
@@ -1120,6 +1123,36 @@ func EffectiveRichActivityMode(cfg *Config, proj *ProjectConfig) string {
 	return "full"
 }
 
+// EffectiveCardTemplates resolves project display overrides independently.
+// A pointer to an empty string is an explicit opt-out of an inherited template.
+func EffectiveCardTemplates(cfg *Config, proj *ProjectConfig) (summary, header string, maxLen int) {
+	maxLen = 32
+	apply := func(display *DisplayConfig) {
+		if display == nil {
+			return
+		}
+		if display.CardSummaryTemplate != nil {
+			summary = *display.CardSummaryTemplate
+		}
+		if display.CardHeaderTemplate != nil {
+			header = *display.CardHeaderTemplate
+		}
+		if display.CardHeaderMaxLen != nil {
+			maxLen = *display.CardHeaderMaxLen
+			if maxLen == 0 {
+				maxLen = 32
+			}
+		}
+	}
+	if cfg != nil {
+		apply(&cfg.Display)
+	}
+	if proj != nil {
+		apply(proj.Display)
+	}
+	return
+}
+
 // validatePermissive is like validate but skips the "at least one platform"
 // requirement so that commands like `cc-connect web` can operate on agent-only
 // configs before platforms have been set up.
@@ -1208,6 +1241,9 @@ func (c *Config) validateInternal(permissive bool) error {
 func validateDisplayConfig(prefix string, display *DisplayConfig) error {
 	if display == nil {
 		return nil
+	}
+	if display.CardHeaderMaxLen != nil && *display.CardHeaderMaxLen < 0 {
+		return fmt.Errorf("config: %s.card_header_max_len must be >= 0", prefix)
 	}
 	if display.Mode != nil {
 		switch *display.Mode {

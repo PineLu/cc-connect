@@ -1116,6 +1116,37 @@ func (e *Engine) SetFooterTemplate(tmpl string) {
 	e.footerTemplateTmpl = nil // force re-parse on next use
 }
 
+func (e *Engine) cardTemplateData(agent Agent, session AgentSession, workspaceDir, contextLeft string, turnStart time.Time, tools, thinking int) CardTemplateData {
+	footer := e.buildFooterTemplateData(session, agent, workspaceDir, contextLeft, turnStart, tools, thinking)
+	data := CardTemplateData{
+		Model: footer.Model, Effort: footer.Effort, Ctx: footer.Ctx, Elapsed: footer.Elapsed,
+		ToolCalls: tools, ThinkingEvents: thinking, ToolCallsText: footer.ToolCallsText, ThinkingEventsText: footer.ThinkingEventsText,
+		Lang: e.i18n.CurrentLang(),
+	}
+	if agent != nil {
+		data.Agent = normalizeProgressAgentLabel(agent.Name())
+		if named, ok := agent.(interface{ CLIDisplayName() string }); ok {
+			if label := strings.TrimSpace(named.CLIDisplayName()); label != "" {
+				data.Agent = label
+			}
+		}
+	}
+	return data
+}
+
+// SetCardTemplates applies immutable card template settings to platforms that
+// expose the optional card-template capability.
+func (e *Engine) SetCardTemplates(summaryTemplate, headerTemplate string, headerMaxLen int) {
+	if headerMaxLen < 0 {
+		headerMaxLen = 32
+	}
+	for _, p := range e.platforms {
+		if setter, ok := p.(CardTemplateSetter); ok {
+			setter.SetCardTemplates(summaryTemplate, headerTemplate, headerMaxLen)
+		}
+	}
+}
+
 // SetFilterExternalSessions controls whether /list, /switch, /delete, etc.
 // hide sessions created by direct CLI usage in the same work_dir.
 // Default false = show all sessions from the agent.
@@ -6107,14 +6138,33 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	if replyAgent == nil {
 		replyAgent = e.agent
 	}
+	cardContextLeft := ""
+	cardData := func() CardTemplateData {
+		return e.cardTemplateData(replyAgent, turnAgentSession, workspaceDir, cardContextLeft, turnStart, toolCount, thinkingEvents)
+	}
+	withCardData := func(p Platform, ctx any) any {
+		if templates, ok := p.(CardTemplateSupport); ok && templates.CardTemplatesEnabled() {
+			return templates.WithCardTemplateData(ctx, cardData())
+		}
+		return ctx
+	}
+	renderRichCard := func(p Platform, status CardStatus, title string, steps []ToolStep, body string, streaming bool, footer string, countsOnly bool) string {
+		if templates, ok := p.(CardTemplateSupport); ok && templates.CardTemplatesEnabled() {
+			return templates.BuildRichCardWithTemplateData(status, title, steps, body, streaming, footer, countsOnly, cardData())
+		}
+		if countsOnly {
+			return p.(RichCardCountsRenderer).BuildRichCardCounts(status, title, thinkingEvents, toolCount, body, streaming, footer)
+		}
+		return p.(RichCardSupporter).BuildRichCard(status, title, steps, body, streaming, footer)
+	}
 	workspaceRenderer := func(content string) string {
 		return e.renderOutgoingContentForWorkspace(state.platform, content, workspaceDir)
 	}
 	sendWorkspace := func(p Platform, replyCtx any, content string) {
-		e.sendForWorkspace(p, replyCtx, content, workspaceDir)
+		e.sendForWorkspace(p, withCardData(p, replyCtx), content, workspaceDir)
 	}
 	sendWorkspaceWithError := func(p Platform, replyCtx any, content string) error {
-		return e.sendWithErrorForWorkspace(p, replyCtx, content, workspaceDir)
+		return e.sendWithErrorForWorkspace(p, withCardData(p, replyCtx), content, workspaceDir)
 	}
 
 	// Streaming card: aggregate entire turn into a single updatable card.
@@ -6134,6 +6184,18 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	sp := newStreamPreview(e.streamPreview, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
 	state.mu.Unlock()
+	refreshCardData := func(p Platform) {
+		// Rich cards receive a fresh snapshot directly at each render. Only the
+		// legacy preview/progress paths need a context snapshot for later updates.
+		if _, rich := p.(RichCardSupporter); rich && e.display.CardMode == "rich" {
+			return
+		}
+		if templates, ok := p.(CardTemplateSupport); ok && templates.CardTemplatesEnabled() {
+			data := cardData()
+			sp.setCardTemplateData(e.ctx, data)
+			cp.ctx = WithCardTemplateData(e.ctx, data)
+		}
+	}
 
 	// The card handle is owned by this turn's event loop, not the shared
 	// interactive state. Finalize it here when /stop (including the card action)
@@ -6144,7 +6206,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return
 		}
 		p := state.platform
-		counts, ok := p.(RichCardCountsRenderer)
+		_, ok := p.(RichCardCountsRenderer)
 		if !ok {
 			return
 		}
@@ -6170,7 +6232,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				footer = s
 			}
 		}
-		card := counts.BuildRichCardCounts(CardStatusStopped, e.i18n.T(MsgCardStopped), thinkingEvents, toolCount, body, false, footer)
+		card := renderRichCard(p, CardStatusStopped, e.i18n.T(MsgCardStopped), nil, body, false, footer, true)
 		if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 			slog.Warn("rich card: failed to finalize stopped turn", "platform", p.Name(), "error", err)
 		}
@@ -6352,13 +6414,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		// main codebase has no per-session quiet flag; pr309 referenced
 		// sessionQuiet which we drop. e.display.ThinkingMessages /
 		// ToolMessages handle user-level quiet in the fallback branches.
-		richCardSupporter, hasRichCard := p.(RichCardSupporter)
+		_, hasRichCard := p.(RichCardSupporter)
 		// Card 2.0 rich-card path is opt-in via [display] mode = "rich".
 		// Default "legacy" keeps upstream behavior for all platforms.
 		if e.display.CardMode != "rich" {
 			hasRichCard = false
 		}
-		countsRenderer, hasCountsRenderer := p.(RichCardCountsRenderer)
+		_, hasCountsRenderer := p.(RichCardCountsRenderer)
 		countsOnly := hasRichCard && hasCountsRenderer && e.display.RichActivityMode == "counts_only"
 		richMarkdownResolver, hasRichMarkdownResolver := p.(RichCardMarkdownResolver)
 		resolveRichCardMarkdown := func(markdown string, final bool) string {
@@ -6373,9 +6435,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if streaming {
 					title = "耗时 " + formatRichCardElapsed(time.Since(turnStart))
 				}
-				return countsRenderer.BuildRichCardCounts(status, title, thinkingEvents, toolCount, resolved, streaming, statusFooter)
 			}
-			return richCardSupporter.BuildRichCard(status, title, steps, resolved, streaming, statusFooter)
+			return renderRichCard(p, status, title, steps, resolved, streaming, statusFooter, countsOnly)
 		}
 		queueCountsCard := func(status CardStatus) {
 			if !countsOnly || cardMessageID == nil {
@@ -6404,6 +6465,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			})
 		}
 
+		refreshCardData(p)
 		switch event.Type {
 		case EventModelSwitch:
 			e.relayModelSwitch(p, replyCtx, sessionKey, event.ModelSwitch)
@@ -6428,6 +6490,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// platform chooses to display (or suppress) thinking details.
 			if strings.TrimSpace(event.Content) != "" {
 				thinkingEvents++
+				refreshCardData(p)
 			}
 			if hasRichCard {
 				// When thinking messages are suppressed, skip card creation.
@@ -6526,6 +6589,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventToolUse:
 			toolCount++
+			refreshCardData(p)
 			if hasRichCard {
 				// When tool messages are suppressed, skip card updates on tool events.
 				if !e.display.ToolMessages && !countsOnly {
@@ -7251,6 +7315,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						footerContext = fmt.Sprintf("[ctx: ~%d%%]", selfPct)
 					}
 				}
+				cardContextLeft = footerContext
 				if status := e.buildClaudeStatusLineFooter(replyAgent, state.agentSession, workspaceDir, turnStart, toolCount, thinkingEvents); status != "" {
 					statusFooter = status
 				} else if footer := e.buildReplyFooter(replyAgent, state.agentSession, workspaceDir, footerContext, turnStart, toolCount, thinkingEvents); footer != "" {
@@ -7270,6 +7335,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					"usage_available", contextUsage != nil, "platform", p.Name())
 			}
 			fullResponse = cleanResponse
+			refreshCardData(p)
 
 			turnDuration := time.Since(turnStart)
 			slog.Info("turn complete",
@@ -7325,7 +7391,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					slog.Error("streaming card finalize failed, sending fallback", "error", err)
 					// Fallback: send the response as a normal message — but never
 					// for a silent reply, which has no deliverable content.
-					if !isSilent && !e.sendFinalWithOutbox(sessionKey, e.ctx, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError) {
+					if !isSilent && !e.sendFinalWithOutbox(sessionKey, e.ctx, p, withCardData(p, replyCtx), fullResponse, statusFooter, sendWorkspaceWithError) {
 						return
 					}
 				}
@@ -7404,12 +7470,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					richStatusFooter = formatElapsed(time.Since(turnStart), false, e.i18n.currentLang()) + "\n" + legacyStatusFooter
 				}
 				finalBody := resolveRichCardMarkdown(parts[0], true)
-				var finalCard string
-				if countsOnly {
-					finalCard = countsRenderer.BuildRichCardCounts(CardStatusDone, "", thinkingEvents, toolCount, finalBody, false, richStatusFooter)
-				} else {
-					finalCard = richCardSupporter.BuildRichCard(CardStatusDone, "", toolSteps, finalBody, false, richStatusFooter)
-				}
+				finalCard := renderRichCard(p, CardStatusDone, "", toolSteps, finalBody, false, richStatusFooter, countsOnly)
 				if cardMessageID != nil {
 					// Forced final flush via cardkit-v1 streaming text update before
 					// flipping status to Done via full-card Patch. The throttle in the
@@ -7442,12 +7503,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				for _, overflow := range parts[1:] {
 					overflowBody := resolveRichCardMarkdown(overflow, true)
-					var overflowCard string
-					if countsOnly {
-						overflowCard = countsRenderer.BuildRichCardCounts(CardStatusDone, "", thinkingEvents, toolCount, overflowBody, false, richStatusFooter)
-					} else {
-						overflowCard = richCardSupporter.BuildRichCard(CardStatusDone, "", nil, overflowBody, false, richStatusFooter)
-					}
+					overflowCard := renderRichCard(p, CardStatusDone, "", nil, overflowBody, false, richStatusFooter, countsOnly)
 					if err := p.Send(e.ctx, replyCtx, overflowCard); err != nil {
 						slog.Error("failed to send overflow rich card", "error", err)
 						return
@@ -7461,7 +7517,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if segmentStart < len(textParts) {
 					unsent := strings.Join(textParts[segmentStart:], "")
 					if unsent != "" {
-						if !e.sendFinalWithOutbox(sessionKey, e.ctx, p, replyCtx, unsent, statusFooter, sendWorkspaceWithError) {
+						if !e.sendFinalWithOutbox(sessionKey, e.ctx, p, withCardData(p, replyCtx), unsent, statusFooter, sendWorkspaceWithError) {
 							return
 						}
 					}
@@ -7470,13 +7526,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				sp.discard()
 				metaOnly := strings.TrimSpace(strings.TrimPrefix(fullResponse, baseResponse))
 				if metaOnly != "" || statusFooter != "" {
-					if !e.sendFinalWithOutbox(sessionKey, e.ctx, p, replyCtx, metaOnly, statusFooter, sendWorkspaceWithError) {
+					if !e.sendFinalWithOutbox(sessionKey, e.ctx, p, withCardData(p, replyCtx), metaOnly, statusFooter, sendWorkspaceWithError) {
 						return
 					}
 				}
 				slog.Debug("EventResult: suppressed duplicate side-channel text", "response_len", len(fullResponse))
 			} else {
-				previewFinished, previewErr := finishStreamPreviewWithChunks(sp, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError)
+				previewFinished, previewErr := finishStreamPreviewWithChunks(sp, p, withCardData(p, replyCtx), fullResponse, statusFooter, sendWorkspaceWithError)
 				if previewErr != nil {
 					slog.Error("EventResult: stream preview overflow send failed", "error", previewErr)
 					return
@@ -7485,7 +7541,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					slog.Debug("EventResult: finalized via stream preview", "response_len", len(fullResponse), "footer_len", len(statusFooter))
 				} else {
 					slog.Debug("EventResult: sending via p.Send (preview inactive or failed)", "response_len", len(fullResponse), "footer_len", len(statusFooter))
-					if !e.sendFinalWithOutbox(sessionKey, e.ctx, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError) {
+					if !e.sendFinalWithOutbox(sessionKey, e.ctx, p, withCardData(p, replyCtx), fullResponse, statusFooter, sendWorkspaceWithError) {
 						return
 					}
 				}
@@ -7614,6 +7670,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				segmentStart = 0
 				toolCount = 0
 				thinkingEvents = 0
+				cardContextLeft = ""
 				turnStart = time.Now()
 				firstEventLogged = false
 				waitStart = time.Now()
@@ -7830,7 +7887,7 @@ channelClosed:
 				}
 			}
 		} else {
-			previewFinished, previewErr := finishStreamPreviewWithChunks(sp, p, replyCtx, fullResponse, "", sendWorkspaceWithError)
+			previewFinished, previewErr := finishStreamPreviewWithChunks(sp, p, withCardData(p, replyCtx), fullResponse, "", sendWorkspaceWithError)
 			if previewErr != nil {
 				slog.Error("stream preview: overflow send failed after process exit", "error", previewErr)
 				return
@@ -9070,7 +9127,7 @@ func (e *Engine) buildFooterTemplateData(session AgentSession, agent Agent, work
 		ThinkingEventsText: e.footerThinkingEventsSegment(footerToolCount(thinkingEvents)),
 	}
 	if !turnStart.IsZero() {
-		data.Elapsed = formatElapsed(time.Since(turnStart), false, e.i18n.currentLang())
+		data.Elapsed = formatElapsed(time.Since(turnStart), false, e.i18n.CurrentLang())
 	}
 
 	usage := replyFooterSessionContextUsage(session)

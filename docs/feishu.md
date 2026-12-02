@@ -367,6 +367,29 @@ rich_activity_mode = "counts_only"
 最终回答超过飞书单卡最多 5 个 Markdown 表格时，仍按原有逻辑拆成多张 Card 2.0，
 保留后续表格的正常格式；兜底发送会将预构建的卡片 JSON 按交互卡片发送。
 
+### 卡片预览摘要与标题模板（可选）
+
+可在全局 `[display]` 或单项目 `[projects.display]` 设置：
+
+```toml
+[projects.display]
+card_summary_template = "{{if .Agent}}{{.Agent}} · {{end}}{{.Summary}}"
+card_header_template = "{{.StatusText}}{{if .Elapsed}} · {{.Elapsed}}{{end}}"
+card_header_max_len = 32
+```
+
+项目模板逐字段继承全局配置；项目字段显式设为空字符串时会关闭继承。未配置模板时保持既有卡片行为。
+摘要模板可用 `Agent`, `Model`, `Effort`, `Elapsed`, `FirstLine`, `Summary`, `Ctx`；标题模板可用
+`Status`, `StatusText`, `Elapsed`, `Ctx`, `Tools`, `ToolCallsText`, `Thinking`, `ThinkingEventsText`,
+`Model`, `Effort`, `Agent`。运行数据来自当前 turn 的 Core 快照（包括会话模型、推理强度、上下文和耗时）；底层 Agent 没有提供的数据以及非 Agent 回复中不适用的数据保持为空。`Summary` 复用
+现有 `richCardAnswerSummary` 提取逻辑（FirstLine 为未截断的首个有效纯文本行，Summary 截断为 28 个 rune 并附省略号）。Elapsed 与 Footer 的本地化耗时格式一致；Ctx 为百分比数值字符串，不带 %；Tools/Thinking 为计数字符串，零时为空。模板解析发生于配置加载/重载，执行失败时保留原摘要或标题。
+标题长度按 Unicode rune 截断，空白会折叠；`card_header_max_len` 默认 32，配置为 0 也使用 32。标题模板只替换标题文字，
+状态颜色仍由卡片状态决定。普通 legacy 回复继续不创建 JSON header；progress card 保留正文中的原有状态标题，不套用 `card_header_template`，但可自定义会话预览摘要。
+
+配置摘要成功生成时会写入 Feishu `config.summary.content`；Rich 卡片不会再把重复的正文摘要附加到
+Done 标题。没有摘要配置或渲染失败时沿用旧行为；若仅启用 Header 模板导致旧标题改变，则将旧标题作为预览摘要兜底。模板覆盖普通卡片回复、Rich 卡片和 progress card；纯文本消息保持原样。progress card 使用现有增量更新同步摘要。
+已通过 Hermes ACP 的 rich counts_only、rich full、legacy progress card 与 legacy 流式正文的飞书客户端验收；停止/错误、超限回退等边界目前以自动化测试覆盖为主。
+
 #### 状态刷新与异常处理
 
 - **运行态合并刷新**：`counts_only` 每个任务使用独立的后台卡片更新器，只保留最新状态。思考/工具计数的整卡更新约每 2 秒最多一次，未收到新事件时不会空刷新；CardKit 的正文文本更新仍尽量以约 200ms 间隔流式发送，且与整卡更新串行，不阻塞 ACP 事件消费。实际刷新速度取决于飞书接口；耗时标题是最近一次整卡更新的时间，不是持续计时器。短任务可能直接从首帧进入完成态，中间不显示全部计数，**最终 Footer 仍使用准确事件总数**。

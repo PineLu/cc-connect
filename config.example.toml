@@ -156,6 +156,14 @@ level = "info" # debug, info, warn, error
 # [[projects]]
 # name = "noisy-project"
 # [projects.display]
+# card_summary_template = "{{if .Agent}}{{.Agent}} · {{end}}{{.Summary}}"
+# card_header_template = "{{.StatusText}}{{if .Elapsed}} · {{.Elapsed}}{{end}}"
+# card_header_max_len = 32
+# Go text/template fields: summary = Agent, Model, Effort, Elapsed, FirstLine,
+# Summary, Ctx; header = Status, StatusText, Elapsed, Ctx, Tools, ToolCallsText,
+# Thinking, ThinkingEventsText, Model, Effort, Agent. Empty project strings
+# explicitly disable inherited templates. Header color remains status-owned.
+# Header templates apply only to cards with a header; legacy cards stay headerless.
 # thinking_messages = false  # Override only this field; others inherit from global
 # tool_messages = false
 # hide_agent_footer = true   # Hide agent-emitted model/token footer only for this project

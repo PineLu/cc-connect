@@ -65,7 +65,7 @@
 - **已知缺陷**：拼摘要仅有 `if countsOnly` 分支（`feishu.go:8838-8843`）。`rich_activity_mode = "full"` 时 Done 卡片的 `header.title` 只写 `Done`，群聊预览也就只有 `Done`，正文摘要完全丢失。legacy 走 body 首文本，反而正常。
 - 官方字段：`config.summary.content`，见 https://open.feishu.cn/document/feishu-cards/card-json-v2-structure
 
-### 待实施：卡片摘要自定义方案（2026-12-02 规划，未开工）
+### 卡片摘要与标题模板（2026-12-02）
 
 **目标**：让卡片预览摘要可配置，不再依赖自动提取或被 `header.title` 改写。
 
@@ -185,7 +185,39 @@ footer_template      = "{{.Model}}{{if .Effort}} · {{.Effort}}{{end}} · ctx {{
 
 **工作量**：约 200–300 行。
 
-**前置依赖已解除（2026-12-02）**：上游同步已完成提交并推送 `5da10b7a`，本规划合入同步分支，主工作区本身暂未切换。后续实施前须在新基线上重新定位上述函数与行号；Summary/Header 尚未开工。
+**前置依赖已解除（2026-12-02）**：上游同步已完成提交并推送 `5da10b7a`，本规划合入同步分支，主工作区本身暂未切换。具体代码行号以当前隔离分支为准。
+
+**实现记录（本隔离工作树）**：新增 `[display]` / `[projects.display]` 的 `card_summary_template`、
+`card_header_template` 与 `card_header_max_len`，项目字段逐项覆盖全局，空字符串可显式关闭继承，默认标题
+上限 32 rune。启动和配置 reload 都将配置下发给可选 Feishu 能力；Feishu 在配置时解析模板，单卡渲染失败
+保留默认摘要/标题。摘要写入 `config.summary.content`，覆盖 legacy 回复、progress preview 与 rich card，
+Done 标题仅在摘要模板渲染成功时移除重复正文摘要。标题颜色仍由 status 决定，headerless legacy 不创建标题。
+
+**审查修复（CARD_TEMPLATE_REVIEW.md）**：Core 使用每轮值快照传递 Agent（优先实际 CLI 显示名）、Model、
+Effort、Ctx、Elapsed 与工具/思考事件计数；Rich full/counts_only 直接传入渲染调用，legacy preview 以
+受锁保护的 context 快照更新，普通回复和 outbox 通过复制 reply context 持久化数据。无真实数据的字段保留空值。
+Feishu 的 PATCH/PUT 终态 Footer 路径、状态更新及超限回退保留 Summary；仅启用 Header 时以旧标题保留预览。
+Progress card 原有增量 partial_update_setting 同步 Summary，不强制替换整卡。FirstLine 与 Summary 共用
+纯文本提取逻辑。标题文本本地化，颜色保持状态控制；0 长度使用默认 32，headerless 卡片不新增标题。
+
+**当前验证**：Core/Feishu/Config 定向回归通过，覆盖真实 turn 数据、两种 rich 模式、四种状态、legacy
+PATCH/PUT 终态、并发隔离、progress 增量更新、fallback、outbox 数据序列化与配置继承；go build ./... 通过。
+全仓库串行回归首轮受 300 秒 Runner 执行预算限制而超时，已返回的包全部通过（含 Core 45.942s、Feishu 99.284s、Config、CLI）；Slack 后的剩余包单独补跑，退出码 0（Telegram 150.255s），两批覆盖全部 Go 包，未报告测试失败。二次 Codex 只读审查未报告明确正确性问题。最终 N-1 文档修正与 O-2 单一去重缓存合并后，Feishu 全包测试（98.535s）、Go Vet、diff check 均通过。
+
+**生产部署与实测（2026-12-02，北京时间）**：
+- 08:51 部署 arm64 no_web 二进制，SHA256 `061d5bddadbe45e9cd72b9f958cccd27fb4f38fc0c2c5feefb430eee0ecec278`，PID 33110 → 26826；五项目 platform ready，API socket 正常。
+- 回滚备份：主工作区 `cc-connect-arm64.bak-20261202_085142-pre-card-template`，配置 `~/.cc-connect/config.toml.bak-20261202_085142-pre-card-template`。
+- T01 默认兼容性：09:24:24 复测发送，用户确认通过。
+- T02 Summary/Header 独立展示：09:29:55 Hermes 热重载，09:30:08 发送，09:30:27 rich counts_only 终态更新成功，用户确认通过。
+- T03 会话元数据：09:31:41 热重载，09:31:56 发送，09:32:12 终态更新成功（tools=4、thinking_events=15），用户确认通过。底层未提供的元数据允许为空；未逐字段记录客户端值。
+- 09:33:28 移除仅用于 T02/T03 的三个项目级临时模板配置并热重载成功，生产配置与部署前备份逐字节一致；PID 仍为 26826。
+- T04 rich full：09:35:18 发送，09:36:11 终态更新成功（tools=2、thinking_events=131），用户确认完整活动面板及预览/标题展示通过。
+- T05 legacy + progress_style=card：09:37:15 发送，09:37:28 turn complete（tools=2、thinking_events=61），用户确认独立进度卡、最终回复及摘要通过。
+- T06 legacy stream：09:37:28 发送，09:37:39 turn complete（tools=0），用户确认流式正文与最终摘要/Footer 通过；INFO 日志未单独记录实际流式更新调用。
+- 09:38:15 恢复原 counts_only 配置并热重载成功，生产配置与部署前备份逐字节一致，PID 仍为 26826。
+- 09:39 用户确认 T04～T06 均通过。T01～T06 全部通过，覆盖 Hermes ACP 的 rich counts_only、rich full、legacy progress 与 legacy stream 客户端展示。停止/错误、超限回退等边界有自动化覆盖，未单独进行本轮客户端 E2E。
+- 正式配置：09:42～09:52 为 `tujia-feishu-hermes` 与 `tujia-feishu-agent-claude` 启用正文摘要和「状态 · 步数 · 耗时」标题，切换为 rich/full，thinking_messages=false、tool_messages=true；保留原 Footer 和各项目截断配置。耗时沿用原本地化秒/分/小时格式，模板仅去掉中文「用时」前缀；零工具调用显示 0 步。两项目热重载成功，用户于 10:08 确认无问题。空 Thinking 占位及 Footer 思考计数仍属现有行为。
+- 生产继续运行已验收二进制，正式配置仅保存在本地 ~/.cc-connect/config.toml，不纳入 Git。源码交付分支为 sync-upstream-1201，主工作区源码尚未合并。
 
 ## 2026-11-19：CodeBuddy ACP 权限模式切换（历史交接）
 

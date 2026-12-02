@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add inherited Feishu card summary/header templates with explicit empty project overrides, Unicode header truncation, and fail-open rendering. Wire settings on startup and config reload; use immutable per-turn metadata for agent/model/effort/context/elapsed/counters. Preserve custom summaries through legacy footer finalization, progress incremental updates, and rich fallback; preserve existing previews when only the header is customized. Validated default compatibility, independent preview/header rendering, and turn metadata in production on Hermes ACP rich counts-only, rich full, legacy progress card, and legacy stream paths; all six client acceptance cases passed. Stop/error and oversize fallback have automated coverage.
+
 ## Local fork: upstream sync and production validation (2026-12-02)
 
 - Merge upstream `main@af4e75d9` into the local counts-only rich-card baseline, preserving ACP compatibility, Feishu thread and mention handling, asynchronous card updates, and stop finalization.

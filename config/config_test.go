@@ -564,6 +564,30 @@ func TestValidateProjectDisplayConfig(t *testing.T) {
 	}
 }
 
+func TestEffectiveCardTemplatesProjectOverrideAndDefault(t *testing.T) {
+	globalSummary, globalHeader, projectEmpty := "global summary", "global header", ""
+	globalMax, projectMax := 48, 20
+	cfg := Config{Display: DisplayConfig{
+		CardSummaryTemplate: &globalSummary,
+		CardHeaderTemplate:  &globalHeader,
+		CardHeaderMaxLen:    &globalMax,
+	}}
+	proj := ProjectConfig{Display: &DisplayConfig{CardSummaryTemplate: &projectEmpty, CardHeaderMaxLen: &projectMax}}
+	summary, header, maxLen := EffectiveCardTemplates(&cfg, &proj)
+	if summary != "" || header != globalHeader || maxLen != projectMax {
+		t.Fatalf("effective templates = (%q, %q, %d), want (%q, %q, %d)", summary, header, maxLen, "", globalHeader, projectMax)
+	}
+	proj.Display.CardSummaryTemplate = nil
+	proj.Display.CardHeaderMaxLen = nil
+	summary, header, maxLen = EffectiveCardTemplates(&cfg, &proj)
+	if summary != globalSummary || header != globalHeader || maxLen != globalMax {
+		t.Fatalf("inherited templates = (%q, %q, %d), want (%q, %q, %d)", summary, header, maxLen, globalSummary, globalHeader, globalMax)
+	}
+	if _, _, got := EffectiveCardTemplates(&Config{}, nil); got != 32 {
+		t.Fatalf("default header max len = %d, want 32", got)
+	}
+}
+
 func TestLoad_DefaultsDataDir(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)

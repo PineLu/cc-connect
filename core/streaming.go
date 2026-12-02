@@ -107,6 +107,46 @@ type RichCardCountsRenderer interface {
 	BuildRichCardCounts(status CardStatus, title string, thinkingEvents, toolCalls int, markdown string, streaming bool, statusFooter string) string
 }
 
+// CardTemplateSetter is an optional platform capability for card preview and
+// header templates. Implementations must treat the supplied strings as
+// immutable configuration and keep per-message render data local to each call.
+type CardTemplateSetter interface {
+	SetCardTemplates(summaryTemplate, headerTemplate string, headerMaxLen int)
+}
+
+// CardTemplateData is a value snapshot of one turn, never shared between
+// sessions. Platforms add their own text/status fields at render time.
+type CardTemplateData struct {
+	Agent, Model, Effort, Ctx, Elapsed string
+	ToolCallsText, ThinkingEventsText  string
+	ToolCalls, ThinkingEvents          int
+	Lang                               Language
+}
+
+type CardTemplateSupport interface {
+	CardTemplatesEnabled() bool
+	WithCardTemplateData(replyCtx any, data CardTemplateData) any
+	BuildRichCardWithTemplateData(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, footer string, countsOnly bool, data CardTemplateData) string
+}
+
+type cardTemplateContextKey struct{}
+
+func WithCardTemplateData(ctx context.Context, data CardTemplateData) context.Context {
+	return context.WithValue(ctx, cardTemplateContextKey{}, data)
+}
+
+func CardTemplateDataFromContext(ctx context.Context) (CardTemplateData, bool) {
+	data, ok := ctx.Value(cardTemplateContextKey{}).(CardTemplateData)
+	return data, ok
+}
+
+// setCardTemplateData takes the same lock as timer-driven preview updates.
+func (sp *streamPreview) setCardTemplateData(ctx context.Context, data CardTemplateData) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	sp.ctx = WithCardTemplateData(ctx, data)
+}
+
 // RichCardMarkdownResolver is an optional interface for platforms that need to
 // pre-process rich-card markdown before it is rendered or streamed.
 //
@@ -491,7 +531,11 @@ func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 	// via SendPreviewStart (first flush), we must still call UpdateMessage
 	// because it may apply different formatting (e.g. Markdown→HTML for
 	// Telegram).
-	if finalText == sp.lastSentText && sp.lastSentViaUpdate && statusFooter == "" {
+	templatesEnabled := false
+	if templates, ok := sp.platform.(CardTemplateSupport); ok {
+		templatesEnabled = templates.CardTemplatesEnabled()
+	}
+	if finalText == sp.lastSentText && sp.lastSentViaUpdate && statusFooter == "" && !templatesEnabled {
 		slog.Debug("stream preview finish: text unchanged and no footer, skipping",
 			"text_len", len(finalText))
 		return true
