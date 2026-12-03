@@ -9,7 +9,7 @@ import (
 )
 
 // mapSessionUpdate turns one ACP session/update payload into zero or more core events.
-func mapSessionUpdate(sessionID string, params json.RawMessage) []core.Event {
+func mapSessionUpdate(sessionID string, params json.RawMessage, toolName string) []core.Event {
 	var wrap struct {
 		SessionID string          `json:"sessionId"`
 		Update    json.RawMessage `json:"update"`
@@ -35,9 +35,9 @@ func mapSessionUpdate(sessionID string, params json.RawMessage) []core.Event {
 	case "agent_message_chunk":
 		return mapAgentMessageChunk(sid, wrap.Update)
 	case "tool_call":
-		return mapToolCall(sid, wrap.Update)
+		return mapToolCall(sid, wrap.Update, toolName)
 	case "tool_call_update":
-		return mapToolCallUpdate(sid, wrap.Update)
+		return mapToolCallUpdate(sid, wrap.Update, toolName)
 	case "plan":
 		return mapPlan(sid, wrap.Update)
 	case "user_message_chunk":
@@ -118,7 +118,7 @@ func mapAgentMessageChunk(sessionID string, update json.RawMessage) []core.Event
 	return nil
 }
 
-func mapToolCall(sessionID string, update json.RawMessage) []core.Event {
+func mapToolCall(sessionID string, update json.RawMessage, toolName string) []core.Event {
 	var u struct {
 		ToolCallID string          `json:"toolCallId"`
 		Title      string          `json:"title"`
@@ -129,30 +129,27 @@ func mapToolCall(sessionID string, update json.RawMessage) []core.Event {
 	if err := json.Unmarshal(update, &u); err != nil {
 		return nil
 	}
-	toolName := u.Title
 	if toolName == "" {
-		toolName = u.Kind
-	}
-	if toolName == "" {
-		toolName = "tool"
-	}
-	toolInput := summarizeACPToolInput(u.Kind, u.RawInput)
-	if toolInput == "" {
-		toolInput = u.Title
+		toolName = acpToolName(u.Kind, u.Title)
 	}
 	return []core.Event{{
-		Type:      core.EventToolUse,
-		ToolName:  toolName,
-		ToolInput: toolInput,
-		SessionID: sessionID,
+		Type:       core.EventToolUse,
+		ToolName:   toolName,
+		ToolInput:  acpToolDisplayInput(toolName, u.Title, u.RawInput),
+		ToolCallID: u.ToolCallID,
+		ToolStatus: strings.ToLower(strings.TrimSpace(u.Status)),
+		SessionID:  sessionID,
 	}}
 }
 
-func mapToolCallUpdate(sessionID string, update json.RawMessage) []core.Event {
+func mapToolCallUpdate(sessionID string, update json.RawMessage, toolName string) []core.Event {
 	var u struct {
-		Title   string `json:"title"`
-		Status  string `json:"status"`
-		Content []struct {
+		ToolCallID string          `json:"toolCallId"`
+		Title      string          `json:"title"`
+		Kind       string          `json:"kind"`
+		Status     string          `json:"status"`
+		RawInput   json.RawMessage `json:"rawInput"`
+		Content    []struct {
 			Type    string `json:"type"`
 			Content struct {
 				Type string `json:"type"`
@@ -163,49 +160,32 @@ func mapToolCallUpdate(sessionID string, update json.RawMessage) []core.Event {
 	if err := json.Unmarshal(update, &u); err != nil {
 		return nil
 	}
-	toolLabel := u.Title
-	if toolLabel == "" {
-		toolLabel = "tool"
-	}
 	body := extractToolCallContentText(u.Content)
-	st := strings.ToLower(strings.TrimSpace(u.Status))
-
-	switch {
-	case st == "completed" || st == "failed":
-		if body == "" && st == "completed" {
-			return nil
-		}
-		if st == "failed" && body == "" {
-			body = "(failed)"
-		}
-		return []core.Event{{
-			Type:      core.EventToolResult,
-			ToolName:  toolLabel,
-			Content:   truncateRunes(body, 800),
-			SessionID: sessionID,
-		}}
-	case st == "in_progress" || st == "pending":
-		// Stream intermediate tool output to IM (ACP allows content while not terminal).
-		if body == "" {
-			return nil
-		}
-		return []core.Event{{
-			Type:      core.EventToolResult,
-			ToolName:  toolLabel,
-			Content:   truncateRunes(body, 800),
-			SessionID: sessionID,
-		}}
-	default:
-		if body != "" {
-			return []core.Event{{
-				Type:      core.EventToolResult,
-				ToolName:  toolLabel,
-				Content:   truncateRunes(body, 800),
-				SessionID: sessionID,
-			}}
-		}
+	status := strings.ToLower(strings.TrimSpace(u.Status))
+	if body == "" && status == "failed" {
+		body = "(failed)"
+	}
+	if toolName == "" {
+		toolName = acpToolName(u.Kind, u.Title)
+	}
+	input := acpToolDisplayInput(toolName, u.Title, u.RawInput)
+	// Partial updates can change title/input or status without output.
+	// Keep these for ID-based rich-card updates; they are not new calls.
+	if body == "" && input == "" && status == "" && u.Kind == "" && u.Title == "" {
 		return nil
 	}
+	if u.ToolCallID == "" && body == "" {
+		return nil
+	}
+	return []core.Event{{
+		Type:       core.EventToolResult,
+		ToolName:   toolName,
+		ToolInput:  input,
+		ToolCallID: u.ToolCallID,
+		ToolStatus: status,
+		Content:    truncateRunes(body, 800),
+		SessionID:  sessionID,
+	}}
 }
 
 func extractToolCallContentText(blocks []struct {

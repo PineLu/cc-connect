@@ -15,7 +15,7 @@ func TestMapSessionUpdate_agentMessageChunk(t *testing.T) {
 			"content": {"type": "text", "text": "hello"}
 		}
 	}`)
-	evs := mapSessionUpdate("", params)
+	evs := mapSessionUpdate("", params, "")
 	if len(evs) != 1 || evs[0].Type != core.EventText || evs[0].Content != "hello" {
 		t.Fatalf("got %+v", evs)
 	}
@@ -75,7 +75,7 @@ func TestMapSessionUpdate_agentMessageChunk_AlternativeFormats(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			evs := mapSessionUpdate("", json.RawMessage(tt.params))
+			evs := mapSessionUpdate("", json.RawMessage(tt.params), "")
 			if len(evs) != 1 {
 				t.Fatalf("expected 1 event, got %d", len(evs))
 			}
@@ -132,7 +132,7 @@ func TestMapSessionUpdate_FallbackTextExtraction(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			evs := mapSessionUpdate("", json.RawMessage(tt.params))
+			evs := mapSessionUpdate("", json.RawMessage(tt.params), "")
 			if len(evs) != 1 {
 				t.Fatalf("expected 1 event, got %d", len(evs))
 			}
@@ -159,7 +159,7 @@ func TestMapSessionUpdate_toolCallUpdate_inProgress(t *testing.T) {
 			]
 		}
 	}`)
-	evs := mapSessionUpdate("", params)
+	evs := mapSessionUpdate("", params, "")
 	if len(evs) != 1 || evs[0].Type != core.EventToolResult || evs[0].ToolName != "Run" {
 		t.Fatalf("got %+v", evs)
 	}
@@ -173,7 +173,7 @@ func TestMapSessionUpdate_reasoningChunk(t *testing.T) {
 			"content": {"type": "text", "text": "step 1"}
 		}
 	}`)
-	evs := mapSessionUpdate("", params)
+	evs := mapSessionUpdate("", params, "")
 	if len(evs) != 1 || evs[0].Type != core.EventThinking || evs[0].Content != "step 1" {
 		t.Fatalf("got %+v", evs)
 	}
@@ -194,7 +194,7 @@ func TestMapSessionUpdate_agentThoughtChunk(t *testing.T) {
 				"content": {"type": "text", "text": "internal reasoning"}
 			}
 		}`)
-		evs := mapSessionUpdate("", params)
+		evs := mapSessionUpdate("", params, "")
 		if len(evs) != 1 {
 			t.Fatalf("%s: expected 1 event, got %+v", kind, evs)
 		}
@@ -218,8 +218,8 @@ func TestMapSessionUpdate_toolCall(t *testing.T) {
 			"status": "pending"
 		}
 	}`)
-	evs := mapSessionUpdate("", params)
-	if len(evs) != 1 || evs[0].Type != core.EventToolUse || evs[0].ToolName != "Read file" {
+	evs := mapSessionUpdate("", params, "")
+	if len(evs) != 1 || evs[0].Type != core.EventToolUse || evs[0].ToolName != "read" {
 		t.Fatalf("got %+v", evs)
 	}
 }
@@ -233,7 +233,7 @@ func TestMapSessionUpdate_ACPToolCallUpdatesDoNotIncreaseUseCount(t *testing.T) 
 	}
 	uses := 0
 	for _, payload := range payloads {
-		for _, ev := range mapSessionUpdate("", json.RawMessage(payload)) {
+		for _, ev := range mapSessionUpdate("", json.RawMessage(payload), "") {
 			if ev.Type == core.EventToolUse {
 				uses++
 			}
@@ -284,7 +284,7 @@ func TestMapSessionUpdate_toolCall_withRawInput(t *testing.T) {
 			"rawInput": {"command": "ls -la /tmp"}
 		}
 	}`)
-	evs := mapSessionUpdate("", params)
+	evs := mapSessionUpdate("", params, "")
 	if len(evs) != 1 {
 		t.Fatalf("expected 1 event, got %d", len(evs))
 	}

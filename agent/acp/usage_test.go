@@ -12,7 +12,7 @@ func TestMapSessionUpdate_usageUpdateProducesNoEvent(t *testing.T) {
 		"sessionId": "s1",
 		"update": {"sessionUpdate": "usage_update", "used": 12345, "size": 262144}
 	}`)
-	if evs := mapSessionUpdate("s1", params); len(evs) != 0 {
+	if evs := mapSessionUpdate("s1", params, ""); len(evs) != 0 {
 		t.Fatalf("usage_update must not emit IM events, got %+v", evs)
 	}
 }

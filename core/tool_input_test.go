@@ -72,3 +72,70 @@ func TestTodoWriteLegacyProgressShowsChecklist(t *testing.T) {
 		t.Fatalf("progress should contain readable checklist, got %q", sent)
 	}
 }
+
+func TestMergeRichACPToolResultBySessionAndID(t *testing.T) {
+	steps := []ToolStep{
+		{Kind: ToolStepKindTool, Name: "shell", ToolCallID: "c1", ToolSessionID: "s1", Summary: "first"},
+		{Kind: ToolStepKindTool, Name: "shell", ToolCallID: "c2", ToolSessionID: "s1", Summary: "second"},
+		{Kind: ToolStepKindTool, Name: "shell", ToolCallID: "c1", ToolSessionID: "s2", Summary: "other session"},
+	}
+	update := Event{Type: EventToolResult, ToolName: "shell", ToolCallID: "c1", SessionID: "s1", ToolInput: "cd /tmp && ls -la", ToolStatus: "in_progress"}
+	steps = mergeRichToolResult(steps, update, "partial", 10)
+	if len(steps) != 3 || steps[0].Summary != "cd /tmp &&..." || steps[0].Done || steps[0].Result != "partial" {
+		t.Fatalf("wrong first update: %+v", steps)
+	}
+	if steps[1].Summary != "second" || steps[2].Summary != "other session" || steps[1].Result != "" || steps[2].Result != "" {
+		t.Fatalf("same-name or same-ID foreign session modified: %+v", steps)
+	}
+	update.ToolInput, update.ToolStatus = "", "completed"
+	steps = mergeRichToolResult(steps, update, "", 10)
+	if len(steps) != 3 || !steps[0].Done || steps[0].Result != "partial" || steps[0].Summary != "cd /tmp &&..." {
+		t.Fatalf("completion lost prior fields: %+v", steps)
+	}
+	steps = mergeRichToolResult(steps, Event{ToolCallID: "unknown", SessionID: "s1", ToolName: "tool", ToolStatus: "completed"}, "", 10)
+	if len(steps) != 3 {
+		t.Fatalf("orphan status created a tool row: %+v", steps)
+	}
+}
+
+func TestACPToolRichCardKeepsOneRowPerCall(t *testing.T) {
+	p := &stoppedCountsPlatform{&stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "rich", ToolMessages: true, ToolMaxLen: 10})
+	e.SetReplyFooterEnabled(true)
+	e.SetShowContextIndicator(true)
+	e.SetFooterTemplate("{{.ToolCallsText}}")
+	key := "feishu:acp-tool-id"
+	sess := e.sessions.GetOrCreateActive(key)
+	as := newControllableSession("acp-tool-id")
+	as.events = make(chan Event, 16)
+	state := &interactiveState{agentSession: as, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[key] = state
+	for _, ev := range []Event{
+		{Type: EventToolUse, SessionID: "s", ToolCallID: "c1", ToolName: "shell", ToolInput: "Bash", ToolStatus: "pending"},
+		{Type: EventToolUse, SessionID: "s", ToolCallID: "c2", ToolName: "shell", ToolInput: "pwd"},
+		{Type: EventToolResult, SessionID: "s", ToolCallID: "c1", ToolName: "shell", ToolInput: "cd /tmp && ls -la", ToolStatus: "in_progress", Content: "long result text"},
+		{Type: EventToolResult, SessionID: "s", ToolCallID: "c2", ToolName: "shell", ToolStatus: "completed", Content: "/tmp"},
+		{Type: EventToolUse, SessionID: "s", ToolCallID: "c1", ToolName: "shell", ToolInput: "cd /tmp && ls -la", ToolStatus: "completed"},
+		{Type: EventToolUse, SessionID: "s", ToolCallID: "c2", ToolName: "shell", ToolInput: "pwd", ToolStatus: "completed"},
+		{Type: EventToolResult, SessionID: "s", ToolCallID: "c1", ToolName: "shell", ToolStatus: "in_progress"},
+		{Type: EventText, Content: "done"},
+		{Type: EventResult, Content: "done", Done: true},
+	} {
+		as.events <- ev
+	}
+	e.processInteractiveEvents(state, sess, e.sessions, key, "m", time.Now(), nil, nil, state.replyCtx, 0)
+	_, _, updates, _ := p.snapshot()
+	if len(updates) == 0 {
+		t.Fatal("no rich card updates")
+	}
+	final := updates[len(updates)-1]
+	for _, want := range []string{"status=done", "Summary:cd /tmp &&...", "Result:long resul...", "Summary:pwd", "Result:/tmp", "tools 2"} {
+		if !strings.Contains(final, want) {
+			t.Fatalf("missing %q in %q", want, final)
+		}
+	}
+	if strings.Count(final, "ToolCallID:") != 2 || strings.Count(final, "Status:completed") != 2 || strings.Contains(final, "ls -la") || strings.Contains(final, "result text") {
+		t.Fatalf("duplicate or unbounded tool row: %q", final)
+	}
+}

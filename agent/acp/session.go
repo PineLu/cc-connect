@@ -882,10 +882,7 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 		return
 	}
 	hasVisible := false
-	for _, ev := range mapSessionUpdate(sid, params) {
-		if ev.Type == core.EventToolResult && toolName != "" {
-			ev.ToolName = toolName
-		}
+	for _, ev := range mapSessionUpdate(sid, params, toolName) {
 		if ev.Type == core.EventText && ev.Content != "" {
 			hasVisible = true
 		}

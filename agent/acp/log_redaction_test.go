@@ -20,7 +20,7 @@ func TestACPToolInputAndRawUpdatesStayOutOfLogs(t *testing.T) {
 
 	s := &acpSession{ctx: context.Background(), events: make(chan core.Event, 8), toolInputByID: make(map[string]string)}
 	s.onNotification("session/update", json.RawMessage(`{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","kind":"execute","rawInput":{"command":"`+secret+`"}}}`))
-	mapSessionUpdate("s1", json.RawMessage(`{"invalid":"`+secret+`"`))
+	mapSessionUpdate("s1", json.RawMessage(`{"invalid":"`+secret+`"`), "")
 	if strings.Contains(logs.String(), secret) {
 		t.Fatal("ACP diagnostic log exposed tool input or raw update")
 	}

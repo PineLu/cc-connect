@@ -6095,6 +6095,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var pendingSilentSegment string // hold a possible final marker until the next event
 	silentHold := false             // true while accumulated segment text could still resolve to a bare NO_REPLY marker
 	toolCount := 0
+	seenToolCalls := make(map[[2]string]struct{})
 	thinkingEvents := 0
 	thinkingCount := 0
 	inThinkingSegment := false
@@ -6485,6 +6486,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			})
 		}
 
+		// Some ACP peers send tool_call again when the operation becomes
+		// concrete. Treat repeated scoped IDs as updates, not new calls.
+		if event.Type == EventToolUse && event.ToolCallID != "" {
+			key := [2]string{event.SessionID, event.ToolCallID}
+			if _, seen := seenToolCalls[key]; seen {
+				event.Type = EventToolResult
+			} else {
+				seenToolCalls[key] = struct{}{}
+			}
+		}
+
 		// Only observable content/tool boundaries end a thinking segment.
 		// Empty chunks and unrelated metadata updates do not split it.
 		switch event.Type {
@@ -6630,7 +6642,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					break
 				}
 				if !countsOnly {
-					toolSteps = appendToolStep(toolSteps, event.ToolName, truncateIf(formatToolInput(event.ToolName, event.ToolInput), e.display.ToolMaxLen))
+					summary := truncateIf(formatToolInput(event.ToolName, event.ToolInput), e.display.ToolMaxLen)
+					if event.ToolCallID != "" {
+						toolSteps = append(toolSteps, ToolStep{
+							Kind: ToolStepKindTool, Name: event.ToolName, Summary: summary,
+							ToolCallID: event.ToolCallID, ToolSessionID: event.SessionID,
+							Status: event.ToolStatus,
+							Done:   event.ToolStatus == "completed" || event.ToolStatus == "failed",
+						})
+					} else {
+						toolSteps = appendToolStep(toolSteps, event.ToolName, summary)
+					}
 				}
 				if cardMessageID == nil {
 					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
@@ -6782,9 +6804,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if result != "" {
 					result = truncateIf(result, e.display.ToolMaxLen)
 				}
-				if result != "" || event.ToolStatus != "" || event.ToolExitCode != nil || event.ToolSuccess != nil {
+				// Metadata-only ACP updates refresh the existing rich row but
+				// should not emit standalone legacy result messages.
+				if event.ToolCallID != "" && !hasRichCard && result == "" {
+					break
+				}
+				if result != "" || event.ToolStatus != "" || event.ToolExitCode != nil || event.ToolSuccess != nil || (event.ToolCallID != "" && hasRichCard) {
 					if hasRichCard {
 						toolSteps = mergeRichToolResult(toolSteps, event, result, e.display.ToolMaxLen)
+						if len(toolSteps) == 0 && event.ToolCallID != "" {
+							break
+						}
 						if cardMessageID == nil {
 							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
 							if starter, ok := p.(PreviewStarter); ok {
@@ -7763,6 +7793,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				textParts = nil
 				segmentStart = 0
 				toolCount = 0
+				clear(seenToolCalls)
 				thinkingEvents = 0
 				thinkingCount = 0
 				inThinkingSegment = false
@@ -8012,22 +8043,59 @@ func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen in
 		if steps[i].Kind == ToolStepKindThinking {
 			continue
 		}
-		if strings.TrimSpace(steps[i].Name) == "" || strings.TrimSpace(steps[i].Name) == toolName {
+		if event.ToolCallID != "" {
+			if steps[i].ToolCallID == event.ToolCallID && steps[i].ToolSessionID == event.SessionID {
+				idx = i
+				break
+			}
+			continue
+		}
+		if steps[i].ToolCallID == "" && (strings.TrimSpace(steps[i].Name) == "" || strings.TrimSpace(steps[i].Name) == toolName) {
 			idx = i
 			break
 		}
 	}
 	if idx == -1 {
+		// Ignore metadata-only updates to calls whose row is not present
+		// (e.g. a late update after a rich-card segment was detached).
+		if event.ToolCallID != "" && result == "" && strings.TrimSpace(event.ToolInput) == "" {
+			return steps
+		}
 		summary := strings.TrimSpace(formatToolInput(toolName, event.ToolInput))
 		if summary != "" {
 			summary = truncateIf(summary, maxLen)
 		}
 		steps = append(steps, ToolStep{
-			Kind:    ToolStepKindTool,
-			Name:    toolName,
-			Summary: summary,
+			Kind:          ToolStepKindTool,
+			Name:          toolName,
+			Summary:       summary,
+			ToolCallID:    event.ToolCallID,
+			ToolSessionID: event.SessionID,
 		})
 		idx = len(steps) - 1
+	}
+
+	if event.ToolCallID != "" {
+		// Apply only fields carried by the partial update; a status-only
+		// completion must not erase previously displayed input or output.
+		step := &steps[idx]
+		if toolName != "tool" && toolName != "Tool" {
+			step.Name = toolName
+		}
+		if strings.TrimSpace(event.ToolInput) != "" {
+			step.Summary = truncateIf(strings.TrimSpace(formatToolInput(step.Name, event.ToolInput)), maxLen)
+		}
+		if result != "" {
+			step.Result = result
+		}
+		if event.ToolStatus != "" {
+			terminal := event.ToolStatus == "completed" || event.ToolStatus == "failed"
+			if !step.Done || terminal {
+				step.Status = event.ToolStatus
+				step.Done = terminal
+			}
+		}
+		return steps
 	}
 
 	if strings.TrimSpace(steps[idx].Name) == "" {
