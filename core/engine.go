@@ -6103,6 +6103,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var lastRichCardLen int
 	var cardMessageID any
 	var partialText string
+	var resumeRichCardAfterPermission bool
 	var countsCardUpdates *richCountsUpdater
 	stopCountsCardUpdates := func() {
 		if countsCardUpdates != nil {
@@ -6113,6 +6114,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	defer stopCountsCardUpdates()
 	var richSegmentStart int
 	richCardText := func() string { return partialText[richSegmentStart:] }
+	resetRichCardSegment := func() {
+		cardMessageID = nil
+		richSegmentStart = len(partialText)
+		toolSteps = nil
+		lastRichCardUpdate = time.Time{}
+		lastRichCardLen = 0
+	}
 	triggerAutoCompress := false
 	pendingSend := sendDone
 
@@ -6202,19 +6210,23 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// closes stopCh, so a newly resumed turn cannot be patched accidentally.
 	finalizeStoppedCard := func() {
 		stopCountsCardUpdates()
-		if cardMessageID == nil || e.display.CardMode != "rich" || e.display.RichActivityMode != "counts_only" {
+		if cardMessageID == nil || e.display.CardMode != "rich" {
 			return
 		}
 		p := state.platform
-		_, ok := p.(RichCardCountsRenderer)
-		if !ok {
+		if _, ok := p.(RichCardSupporter); !ok {
 			return
 		}
+		_, hasCountsRenderer := p.(RichCardCountsRenderer)
+		countsOnly := e.display.RichActivityMode == "counts_only" && hasCountsRenderer
 		updater, ok := p.(MessageUpdater)
 		if !ok {
 			return
 		}
-		body := partialText
+		// Match the body to the card currently owned by this turn. After a
+		// permission fallback, richCardText excludes the already-finalized
+		// segment from the earlier card.
+		body := richCardText()
 		if couldBeSilentPrefix(body) || isSilentReply(body) {
 			body = ""
 		} else if stripped, ok := stripTrailingSilent(body); ok {
@@ -6232,7 +6244,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				footer = s
 			}
 		}
-		card := renderRichCard(p, CardStatusStopped, e.i18n.T(MsgCardStopped), nil, body, false, footer, true)
+		steps := toolSteps
+		if countsOnly {
+			// counts_only deliberately suppresses activity details; full mode
+			// must retain the accumulated tool/reasoning panels in the final card.
+			steps = nil
+		}
+		card := renderRichCard(p, CardStatusStopped, e.i18n.T(MsgCardStopped), steps, body, false, footer, countsOnly)
 		if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 			slog.Warn("rich card: failed to finalize stopped turn", "platform", p.Name(), "error", err)
 		}
@@ -6980,23 +6998,46 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				segmentStart = len(textParts)
 				silentHold = false
 			}
-			// A permission prompt is a visible break in the rich-card stream.
-			// Finish the current card before waiting, then let the continuation
-			// open a new card while retaining partialText for turn history.
+			// Keep the rich progress card alive across permission prompts. The
+			// permission action itself remains a separate message, while the
+			// progress card moves to a waiting state and resumes in place.
+			resumeRichCardAfterPermission = false
 			if hasRichCard {
+				// Stop the counts-only worker before patching the waiting state;
+				// otherwise a queued stale frame could overwrite the new status.
+				stopCountsCardUpdates()
 				if cardMessageID != nil {
-					card := buildResolvedRichCard(CardStatusDone, "", toolSteps, richCardText(), false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
 					if updater, ok := p.(MessageUpdater); ok {
-						if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
-							slog.Debug("rich card: failed to freeze before permission", "platform", p.Name(), "error", err)
+						waitingCard := buildResolvedRichCard(
+							CardStatusWaitingPermission, "", toolSteps, richCardText(), true,
+							e.composeRichStatusFooter(true, turnStart, replyAgent, turnAgentSession, workspaceDir, toolCount, thinkingEvents),
+						)
+						if err := updater.UpdateMessage(e.ctx, cardMessageID, waitingCard); err != nil {
+							slog.Warn("rich card: failed to show permission-waiting state; falling back to a new continuation card",
+								"platform", p.Name(), "error", err)
+						} else {
+							resumeRichCardAfterPermission = true
 						}
 					}
+					if !resumeRichCardAfterPermission {
+						// Preserve the previous split-card behavior when the platform
+						// cannot update the existing message.
+						if updater, ok := p.(MessageUpdater); ok {
+							frozenCard := buildResolvedRichCard(
+								CardStatusDone, "", toolSteps, richCardText(), false,
+								e.composeRichStatusFooter(false, turnStart, replyAgent, turnAgentSession, workspaceDir, toolCount, thinkingEvents),
+							)
+							if err := updater.UpdateMessage(e.ctx, cardMessageID, frozenCard); err != nil {
+								slog.Debug("rich card: failed to freeze before permission", "platform", p.Name(), "error", err)
+							}
+						}
+						resetRichCardSegment()
+					}
+				} else {
+					// No progress card exists yet (e.g. permission was requested
+					// before the first visible text/tool event).
+					resetRichCardSegment()
 				}
-				cardMessageID = nil
-				richSegmentStart = len(partialText)
-				toolSteps = nil
-				lastRichCardUpdate = time.Time{}
-				lastRichCardLen = 0
 			}
 			sp.freeze()
 			if previewActive {
@@ -7042,13 +7083,50 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			<-pending.Resolved
 			slog.Info("permission resolved", "request_id", event.RequestID)
 
-			// The stream preview was frozen+detached when this permission
-			// request was emitted, so any subsequent EventText in this turn
-			// would otherwise be buffered until EventResult and sent as a
-			// single bulk message (regression fixed by
-			// fix/stream-preview-after-permission). unfreeze() restores the
-			// preview so the post-resolution output opens a fresh streaming
-			// card and continues to update incrementally.
+			if resumeRichCardAfterPermission && cardMessageID != nil {
+				state.mu.Lock()
+				turnCancelled := state.turnCancelled
+				state.mu.Unlock()
+				if updater, ok := p.(MessageUpdater); ok {
+					if state.isStopped() || turnCancelled {
+						stoppedCard := buildResolvedRichCard(
+							CardStatusStopped, e.i18n.T(MsgCardStopped), toolSteps, richCardText(), false,
+							e.composeRichStatusFooter(false, turnStart, replyAgent, turnAgentSession, workspaceDir, toolCount, thinkingEvents),
+						)
+						if err := updater.UpdateMessage(e.ctx, cardMessageID, stoppedCard); err != nil {
+							slog.Warn("rich card: failed to mark permission-waiting card as stopped", "platform", p.Name(), "error", err)
+						}
+					} else {
+						workingCard := buildResolvedRichCard(
+							CardStatusWorking, "", toolSteps, richCardText(), true,
+							e.composeRichStatusFooter(true, turnStart, replyAgent, turnAgentSession, workspaceDir, toolCount, thinkingEvents),
+						)
+						if err := updater.UpdateMessage(e.ctx, cardMessageID, workingCard); err != nil {
+							slog.Warn("rich card: failed to resume after permission; falling back to a new continuation card",
+								"platform", p.Name(), "error", err)
+							frozenCard := buildResolvedRichCard(
+								CardStatusDone, "", toolSteps, richCardText(), false,
+								e.composeRichStatusFooter(false, turnStart, replyAgent, turnAgentSession, workspaceDir, toolCount, thinkingEvents),
+							)
+							if freezeErr := updater.UpdateMessage(e.ctx, cardMessageID, frozenCard); freezeErr != nil {
+								slog.Debug("rich card: fallback freeze after resume failure also failed", "platform", p.Name(), "error", freezeErr)
+							}
+							resetRichCardSegment()
+						} else {
+							lastRichCardUpdate = time.Now()
+							lastRichCardLen = len(partialText)
+						}
+					}
+				} else {
+					resetRichCardSegment()
+				}
+			}
+			resumeRichCardAfterPermission = false
+
+			// The stream preview was frozen+detached while waiting for
+			// permission. Restore it so non-rich preview paths can continue
+			// streaming; the rich-card path above has already resumed its
+			// original message handle when the update was supported.
 			sp.unfreeze()
 
 			// Restart idle timer after permission is resolved

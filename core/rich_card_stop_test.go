@@ -11,6 +11,11 @@ import (
 
 type stoppedCountsPlatform struct{ *stubRichCardSilentPlatform }
 
+func (p *stoppedCountsPlatform) BuildRichCard(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, footer string) string {
+	return fmt.Sprintf("full:status=%s title=%q steps=%+v body=%q footer=%q streaming=%t",
+		status, title, steps, markdown, footer, streaming)
+}
+
 func (p *stoppedCountsPlatform) BuildRichCardCounts(status CardStatus, title string, thinkingEvents, toolCalls int, markdown string, streaming bool, footer string) string {
 	return fmt.Sprintf("status=%s title=%q thinking=%d tools=%d body=%q footer=%q streaming=%t",
 		status, title, thinkingEvents, toolCalls, markdown, footer, streaming)
@@ -80,6 +85,77 @@ func TestStopRichCountsOnlyFinalizesExistingCard(t *testing.T) {
 	}
 	if strings.Contains(final, "PRIVATE_REASON") || strings.Contains(final, "PRIVATE_COMMAND") {
 		t.Fatalf("stopped card leaked private activity: %s", final)
+	}
+	if len(streams) == 0 {
+		t.Error("partial text was never streamed")
+	}
+	if got := p.getSent(); len(got) != 1 || !strings.Contains(got[0], "停止") {
+		t.Fatalf("stop should only send its existing command confirmation: %q", got)
+	}
+}
+
+func TestStopRichFullFinalizesExistingCard(t *testing.T) {
+	p := &stoppedCountsPlatform{&stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}}
+	e := NewEngine("stop-test", &stubAgent{}, []Platform{p}, "", LangChinese)
+	e.SetDisplayConfig(DisplayCfg{CardMode: "rich", RichActivityMode: "full", ThinkingMessages: true, ToolMessages: true})
+	e.SetReplyFooterEnabled(true)
+	e.SetShowContextIndicator(true)
+	e.SetFooterTemplate("{{.ThinkingEventsText}} · {{.ToolCallsText}} · {{.Elapsed}}")
+	key := "feishu:stop-rich-full"
+	session := e.sessions.GetOrCreateActive(key)
+	as := newControllableSession("stop-rich-full")
+	state := &interactiveState{agentSession: as, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[key] = state
+	finished := make(chan struct{})
+	go func() {
+		e.processInteractiveEvents(state, session, e.sessions, key, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+		close(finished)
+	}()
+
+	for _, ev := range []Event{
+		{Type: EventThinking, Content: "visible reasoning"},
+		{Type: EventToolUse, ToolName: "Bash", ToolInput: "echo visible-command"},
+		{Type: EventToolResult, ToolName: "Bash", ToolResult: "visible-result"},
+		{Type: EventText, Content: "已产生的部分结果"},
+	} {
+		as.events <- ev
+	}
+	deadline := time.After(3 * time.Second)
+	for {
+		starts, streams, updates, _ := p.snapshot()
+		if len(starts) > 0 &&
+			strings.Contains(strings.Join(updates, "\n"), "Name:Bash") &&
+			(strings.Contains(strings.Join(streams, "\n"), "已产生的部分结果") ||
+				strings.Contains(strings.Join(updates, "\n"), "已产生的部分结果")) {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("the full rich card never showed tool details and partial output")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	e.cmdStop(p, &Message{SessionKey: key, ReplyCtx: "ctx"})
+	select {
+	case <-finished:
+	case <-time.After(3 * time.Second):
+		t.Fatal("/stop did not let the full rich-card event loop exit")
+	}
+
+	starts, streams, updates, _ := p.snapshot()
+	if len(starts) != 1 || len(updates) == 0 {
+		t.Fatalf("expected one existing full card and updates: starts=%d, updates=%d", len(starts), len(updates))
+	}
+	final := updates[len(updates)-1]
+	for _, expected := range []string{
+		"full:status=stopped", `title="已手动终止"`, "Name:Thinking", "Name:Bash",
+		"visible-command", "visible-result", "已产生的部分结果", "思考事件 1", "工具 1", "streaming=false",
+	} {
+		if !strings.Contains(final, expected) {
+			t.Errorf("stopped full card missing %q: %s", expected, final)
+		}
 	}
 	if len(streams) == 0 {
 		t.Error("partial text was never streamed")

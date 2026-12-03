@@ -4941,6 +4941,8 @@ func cardTemplateStatus(data cardTemplateData, status core.CardStatus, fallback 
 	case core.CardStatusThinking, core.CardStatusWorking:
 		data.Status = "working"
 		key = core.MsgCardStatusWorking
+	case core.CardStatusWaitingPermission:
+		key = core.MsgCardStatusWaitingPermission
 	case core.CardStatusDone:
 		key = core.MsgCardStatusDone
 	case core.CardStatusStopped:
@@ -9555,6 +9557,8 @@ func buildCardJSONWithStatus(content string, status core.CardStatus) string {
 	switch status {
 	case core.CardStatusWorking, core.CardStatusThinking:
 		template = "blue"
+	case core.CardStatusWaitingPermission:
+		template = "yellow"
 	case core.CardStatusDone:
 		template = "green"
 	case core.CardStatusError:
@@ -9778,7 +9782,7 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 				richPanelElements(toolSteps, "No tool steps"),
 			))
 		}
-		if len(panelMaps) == 0 && streaming {
+		if len(panelMaps) == 0 && streaming && status != core.CardStatusWaitingPermission {
 			panelMaps = append(panelMaps, buildRichPanel("Reasoning", richPanelElements(nil, "Thinking...")))
 		}
 	}
@@ -9845,6 +9849,9 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 	case core.CardStatusError:
 		headerTemplate = "red"
 		headerTitle = "Error"
+	case core.CardStatusWaitingPermission:
+		headerTemplate = "yellow"
+		headerTitle = core.NewI18n(metadata.Lang).T(core.MsgCardStatusWaitingPermission)
 	case core.CardStatusStopped:
 		headerTemplate = "grey"
 		headerTitle = "Stopped"
@@ -10126,6 +10133,8 @@ func (p *Platform) SetPreviewStatus(previewHandle any, status core.CardStatus) {
 			header["template"] = "red"
 		case core.CardStatusStopped:
 			header["template"] = "grey"
+		case core.CardStatusWaitingPermission:
+			header["template"] = "yellow"
 		default:
 			header["template"] = "blue"
 		}

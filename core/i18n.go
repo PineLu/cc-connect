@@ -729,6 +729,8 @@ const (
 	MsgAgentRelayToolPrompt MsgKey = "agent_relay_tool_prompt"
 )
 
+const MsgCardStatusWaitingPermission MsgKey = "card_status_waiting_permission"
+
 var messages = map[MsgKey]map[Language]string{
 	MsgStarting: {
 		LangEnglish:            "⏳ Processing...",
@@ -762,10 +764,11 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "思考イベント %s",
 		LangSpanish:            "eventos de razonamiento %s",
 	},
-	MsgCardStatusWorking: {LangEnglish: "Working", LangChinese: "处理中", LangTraditionalChinese: "處理中", LangJapanese: "処理中", LangSpanish: "En curso"},
-	MsgCardStatusDone:    {LangEnglish: "Done", LangChinese: "已完成", LangTraditionalChinese: "已完成", LangJapanese: "完了", LangSpanish: "Completado"},
-	MsgCardStatusError:   {LangEnglish: "Error", LangChinese: "失败", LangTraditionalChinese: "失敗", LangJapanese: "エラー", LangSpanish: "Error"},
-	MsgCardStatusStopped: {LangEnglish: "Stopped", LangChinese: "已停止", LangTraditionalChinese: "已停止", LangJapanese: "停止済み", LangSpanish: "Detenido"},
+	MsgCardStatusWorking:           {LangEnglish: "Working", LangChinese: "处理中", LangTraditionalChinese: "處理中", LangJapanese: "処理中", LangSpanish: "En curso"},
+	MsgCardStatusWaitingPermission: {LangEnglish: "Waiting for permission", LangChinese: "等待授权", LangTraditionalChinese: "等待授權", LangJapanese: "許可待ち", LangSpanish: "Esperando permiso"},
+	MsgCardStatusDone:              {LangEnglish: "Done", LangChinese: "已完成", LangTraditionalChinese: "已完成", LangJapanese: "完了", LangSpanish: "Completado"},
+	MsgCardStatusError:             {LangEnglish: "Error", LangChinese: "失败", LangTraditionalChinese: "失敗", LangJapanese: "エラー", LangSpanish: "Error"},
+	MsgCardStatusStopped:           {LangEnglish: "Stopped", LangChinese: "已停止", LangTraditionalChinese: "已停止", LangJapanese: "停止済み", LangSpanish: "Detenido"},
 	MsgCardStopped: {
 		LangEnglish:            "Stopped manually",
 		LangChinese:            "已手动终止",

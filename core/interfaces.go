@@ -854,11 +854,12 @@ type StreamingCardPlatform interface {
 type CardStatus string
 
 const (
-	CardStatusThinking CardStatus = "thinking" // grey
-	CardStatusWorking  CardStatus = "working"  // blue
-	CardStatusDone     CardStatus = "done"     // green
-	CardStatusError    CardStatus = "error"    // red
-	CardStatusStopped  CardStatus = "stopped"  // grey, cancelled by the user
+	CardStatusThinking          CardStatus = "thinking"           // grey
+	CardStatusWorking           CardStatus = "working"            // blue
+	CardStatusWaitingPermission CardStatus = "waiting_permission" // yellow
+	CardStatusDone              CardStatus = "done"               // green
+	CardStatusError             CardStatus = "error"              // red
+	CardStatusStopped           CardStatus = "stopped"            // grey, cancelled by the user
 )
 
 // PreviewStatusUpdater is an optional interface for platforms that support

@@ -323,3 +323,30 @@ func TestCardTemplateUnifiedDedup(t *testing.T) {
 		})
 	}
 }
+
+func TestCardTemplateWaitingPermissionStatus(t *testing.T) {
+	p := &Platform{}
+	p.SetCardTemplates("{{.Summary}}", "{{.Status}}|{{.StatusText}} · {{.Tools}} · {{.Elapsed}}", 64)
+	data := core.CardTemplateData{
+		ToolCalls: 106,
+		Elapsed:   "4分26秒",
+		Lang:      core.LangChinese,
+	}
+	card := p.BuildRichCardWithTemplateData(core.CardStatusWaitingPermission, "", nil, "Before permission", true, "", false, data)
+	if title, color := templateHeader(t, card); title != "waiting_permission|等待授权 · 106 · 4分26秒" || color != "yellow" {
+		t.Fatalf("waiting header=%q color=%q", title, color)
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(card), &payload); err != nil {
+		t.Fatal(err)
+	}
+	body := payload["body"].(map[string]any)
+	elements := body["elements"].([]any)
+	for _, raw := range elements {
+		element := raw.(map[string]any)
+		if element["tag"] == "collapsible_panel" {
+			t.Fatalf("waiting card should not show an empty reasoning panel: %#v", element)
+		}
+	}
+}
