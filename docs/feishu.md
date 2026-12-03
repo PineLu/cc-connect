@@ -364,6 +364,9 @@ rich_activity_mode = "counts_only"
 不显示推理内容时也可供 Footer 使用。自定义 `footer_template` 可加入
 `{{if .ThinkingEventsText}} · {{.ThinkingEventsText}}{{end}}`，或使用数字字段
 `{{.ThinkingEvents}}`；计数为 0 时字段为空，避免无意义的“思考事件 0”。
+可选脚注变量 `{{.ThinkingCount}}` 和 `{{.ThinkingCountText}}` 分别表示可观测思考段数和本地化标签（如“思考 3 次”），为零时为空。
+连续有效思考事件合并计为一段；正文、工具事件、权限/用户输入请求、模型切换和被拒绝的草稿事件结束当前段。
+它是基于可观测事件边界的估算，不是模型内部真实推理轮数。默认脚注及原思考事件口径不变。
 最终回答超过飞书单卡最多 5 个 Markdown 表格时，仍按原有逻辑拆成多张 Card 2.0，
 保留后续表格的正常格式；兜底发送会将预构建的卡片 JSON 按交互卡片发送。
 

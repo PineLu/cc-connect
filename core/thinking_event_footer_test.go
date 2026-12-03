@@ -30,17 +30,25 @@ func TestThinkingEventFooterIndependentOfDisplay(t *testing.T) {
 			e.SetDisplayConfig(cfg)
 			e.SetReplyFooterEnabled(true)
 			e.SetShowContextIndicator(true)
-			e.SetFooterTemplate("{{.ThinkingEventsText}}")
+			e.SetFooterTemplate("{{.ThinkingEventsText}} · {{.ThinkingCountText}} ({{.ThinkingCount}})")
 			key := "feishu:thinking-footer-" + mode
 			session := e.sessions.GetOrCreateActive(key)
 			as := newControllableSession("thinking-footer-" + mode)
+			as.events = make(chan Event, 16) // Buffer the synthetic event sequence before processing.
 			state := &interactiveState{agentSession: as, platform: p, replyCtx: "ctx"}
 			e.interactiveStates[key] = state
 			for _, ev := range []Event{
 				{Type: EventThinking, Content: "  "},
 				{Type: EventThinking, Content: "..."},
 				{Type: EventThinking, Content: "first chunk"},
+				{Type: EventThinking, Content: "…"},
 				{Type: EventThinking, Content: "second chunk"},
+				{Type: EventToolUse, ToolName: "Bash", ToolInput: "pwd"},
+				{Type: EventToolResult, ToolName: "Bash", ToolResult: "ok"},
+				{Type: EventThinking, Content: "third chunk"},
+				{Type: EventText, Content: "progress"},
+				{Type: EventThinking, Content: "fourth chunk"},
+				{Type: EventThinking, Content: "fifth chunk"},
 				{Type: EventText, Content: "answer"},
 				{Type: EventResult, Content: "answer", Done: true},
 			} {
@@ -49,7 +57,7 @@ func TestThinkingEventFooterIndependentOfDisplay(t *testing.T) {
 			e.processInteractiveEvents(state, session, e.sessions, key, "m", time.Now(), nil, nil, state.replyCtx, 0)
 			_, _, updates, _ := base.snapshot()
 			rendered := strings.Join(append(base.getSent(), updates...), "\n")
-			if !strings.Contains(rendered, "thinking events 2") {
+			if !strings.Contains(rendered, "thinking events 5 · thinking segments 3 (3)") {
 				t.Fatalf("mode %s: thinking count missing from final footer: %s", mode, rendered)
 			}
 		})
@@ -72,5 +80,40 @@ func TestThinkingFooterTemplateZeroAndLocalized(t *testing.T) {
 		if got := e.footerThinkingEventsSegment(0); got != "" {
 			t.Errorf("lang %s: zero count should be hidden: %q", tt.lang, got)
 		}
+	}
+}
+
+func TestThinkingCountFooterTemplatePaths(t *testing.T) {
+	e := NewEngine("test", &stubAgent{}, nil, "", LangChinese)
+	e.SetReplyFooterEnabled(true)
+	e.SetShowContextIndicator(true)
+	agent := &stubFooterAgent{model: "test-model"}
+	session := &controllableAgentSession{
+		model: "test-model",
+		contextUsage: &ContextUsage{
+			ContextWindow: 100000, InputTokens: 100, OutputTokens: 50, UsedTokens: 500,
+		},
+	}
+	for name, render := range map[string]func(...int) string{
+		"legacy": func(counts ...int) string {
+			return e.buildReplyFooter(agent, nil, "", "", time.Time{}, counts...)
+		},
+		"status": func(counts ...int) string {
+			return e.buildClaudeStatusLineFooter(agent, session, "", time.Time{}, counts...)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e.SetFooterTemplate("")
+			if before, after := render(22, 178), render(22, 178, 3); before != after {
+				t.Fatalf("default footer changed: %q != %q", before, after)
+			}
+			e.SetFooterTemplate("{{.Model}}{{if .ThinkingCountText}} · {{.ThinkingCountText}} ({{.ThinkingCount}}){{end}}")
+			if got := render(22, 178, 3); got != "test-model · 思考 3 次 (3)" {
+				t.Fatalf("custom footer = %q", got)
+			}
+			if got := render(0, 0, 0); got != "test-model" {
+				t.Fatalf("zero thinking segments should be omitted: %q", got)
+			}
+		})
 	}
 }

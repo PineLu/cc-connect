@@ -834,9 +834,11 @@ name = "my-backend"
 #                   # Custom Go text/template for the CCD-style reply footer.
 #                   # Placeholders: {{.Model}}, {{.Effort}}, {{.Out}}, {{.In}},
 #                   # {{.CW}}, {{.CR}}, {{.Ctx}}, {{.Elapsed}}, {{.Workdir}}, {{.ToolCalls}}, {{.ToolCallsText}}.
+#                   # Optional: {{.ThinkingEvents}}, {{.ThinkingEventsText}}, {{.ThinkingCount}}, {{.ThinkingCountText}}.
 #                   # 自定义 CCD 风格回复 footer 的 Go 模板。
 #                   # 占位符：{{.Model}}, {{.Effort}}, {{.Out}}, {{.In}},
 #                   # {{.CW}}, {{.CR}}, {{.Ctx}}, {{.Elapsed}}, {{.Workdir}}, {{.ToolCalls}}, {{.ToolCallsText}}。
+#                   # 可选思考统计：{{.ThinkingEvents}} / {{.ThinkingEventsText}}（事件数），{{.ThinkingCount}} / {{.ThinkingCountText}}（可观测思考段数）。
 # disabled_commands = ["restart", "upgrade", "cron"]  # Disable specific commands for this project
 #                                                     # 禁用该项目的指定命令
 #

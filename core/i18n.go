@@ -730,6 +730,7 @@ const (
 )
 
 const MsgCardStatusWaitingPermission MsgKey = "card_status_waiting_permission"
+const MsgFooterThinkingCount MsgKey = "footer_thinking_count"
 
 var messages = map[MsgKey]map[Language]string{
 	MsgStarting: {
@@ -763,6 +764,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "思考事件 %s",
 		LangJapanese:           "思考イベント %s",
 		LangSpanish:            "eventos de razonamiento %s",
+	},
+	MsgFooterThinkingCount: {
+		LangEnglish:            "thinking segments %s",
+		LangChinese:            "思考 %s 次",
+		LangTraditionalChinese: "思考 %s 次",
+		LangJapanese:           "思考 %s 回",
+		LangSpanish:            "segmentos de razonamiento %s",
 	},
 	MsgCardStatusWorking:           {LangEnglish: "Working", LangChinese: "处理中", LangTraditionalChinese: "處理中", LangJapanese: "処理中", LangSpanish: "En curso"},
 	MsgCardStatusWaitingPermission: {LangEnglish: "Waiting for permission", LangChinese: "等待授权", LangTraditionalChinese: "等待授權", LangJapanese: "許可待ち", LangSpanish: "Esperando permiso"},

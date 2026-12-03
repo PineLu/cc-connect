@@ -27,7 +27,7 @@ func TestStopRichCountsOnlyFinalizesExistingCard(t *testing.T) {
 	e.SetDisplayConfig(DisplayCfg{CardMode: "rich", RichActivityMode: "counts_only", ThinkingMessages: true, ToolMessages: true})
 	e.SetReplyFooterEnabled(true)
 	e.SetShowContextIndicator(true)
-	e.SetFooterTemplate("{{.ThinkingEventsText}} · {{.ToolCallsText}} · {{.Elapsed}}")
+	e.SetFooterTemplate("{{.ThinkingEventsText}} · {{.ThinkingCountText}} · {{.ToolCallsText}} · {{.Elapsed}}")
 	key := "feishu:stop-rich-counts"
 	session := e.sessions.GetOrCreateActive(key)
 	as := newControllableSession("stop-rich-counts")
@@ -77,7 +77,7 @@ func TestStopRichCountsOnlyFinalizesExistingCard(t *testing.T) {
 	final := updates[len(updates)-1]
 	for _, expected := range []string{
 		"status=stopped", `title="已手动终止"`, "thinking=2", "tools=1",
-		"已产生的部分结果", "思考事件 2", "工具 1", "streaming=false",
+		"已产生的部分结果", "思考事件 2", "思考 1 次", "工具 1", "streaming=false",
 	} {
 		if !strings.Contains(final, expected) {
 			t.Errorf("stopped card missing %q: %s", expected, final)
@@ -100,7 +100,7 @@ func TestStopRichFullFinalizesExistingCard(t *testing.T) {
 	e.SetDisplayConfig(DisplayCfg{CardMode: "rich", RichActivityMode: "full", ThinkingMessages: true, ToolMessages: true})
 	e.SetReplyFooterEnabled(true)
 	e.SetShowContextIndicator(true)
-	e.SetFooterTemplate("{{.ThinkingEventsText}} · {{.ToolCallsText}} · {{.Elapsed}}")
+	e.SetFooterTemplate("{{.ThinkingEventsText}} · {{.ThinkingCountText}} · {{.ToolCallsText}} · {{.Elapsed}}")
 	key := "feishu:stop-rich-full"
 	session := e.sessions.GetOrCreateActive(key)
 	as := newControllableSession("stop-rich-full")
@@ -151,7 +151,7 @@ func TestStopRichFullFinalizesExistingCard(t *testing.T) {
 	final := updates[len(updates)-1]
 	for _, expected := range []string{
 		"full:status=stopped", `title="已手动终止"`, "Name:Thinking", "Name:Bash",
-		"visible-command", "visible-result", "已产生的部分结果", "思考事件 1", "工具 1", "streaming=false",
+		"visible-command", "visible-result", "已产生的部分结果", "思考事件 1", "思考 1 次", "工具 1", "streaming=false",
 	} {
 		if !strings.Contains(final, expected) {
 			t.Errorf("stopped full card missing %q: %s", expected, final)

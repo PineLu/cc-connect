@@ -6096,6 +6096,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	silentHold := false             // true while accumulated segment text could still resolve to a bare NO_REPLY marker
 	toolCount := 0
 	thinkingEvents := 0
+	thinkingCount := 0
+	inThinkingSegment := false
 	waitStart := time.Now()
 	firstEventLogged := false
 	var toolSteps []ToolStep
@@ -6238,9 +6240,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		footer := e.composeRichStatusFooter(false, turnStart, replyAgent, turnAgentSession, workspaceDir, toolCount, thinkingEvents)
 		if e.footerTemplate != "" && e.replyFooterEnabled {
 			contextText := replyFooterContextText(replyFooterSessionContextUsage(turnAgentSession), e.i18n)
-			if s := e.buildClaudeStatusLineFooter(replyAgent, turnAgentSession, workspaceDir, turnStart, toolCount, thinkingEvents); s != "" {
+			if s := e.buildClaudeStatusLineFooter(replyAgent, turnAgentSession, workspaceDir, turnStart, toolCount, thinkingEvents, thinkingCount); s != "" {
 				footer = s
-			} else if s := e.buildReplyFooter(replyAgent, turnAgentSession, workspaceDir, contextText, turnStart, toolCount, thinkingEvents); s != "" {
+			} else if s := e.buildReplyFooter(replyAgent, turnAgentSession, workspaceDir, contextText, turnStart, toolCount, thinkingEvents, thinkingCount); s != "" {
 				footer = s
 			}
 		}
@@ -6483,6 +6485,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			})
 		}
 
+		// Only observable content/tool boundaries end a thinking segment.
+		// Empty chunks and unrelated metadata updates do not split it.
+		switch event.Type {
+		case EventText:
+			if strings.TrimSpace(event.Content) != "" && !isEllipsisOnly(event.Content) {
+				inThinkingSegment = false
+			}
+		case EventToolUse, EventToolResult, EventPermissionRequest, EventUserInputRequest, EventHookRejected, EventModelSwitch:
+			inThinkingSegment = false
+		}
 		refreshCardData(p)
 		switch event.Type {
 		case EventModelSwitch:
@@ -6508,6 +6520,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// platform chooses to display (or suppress) thinking details.
 			if strings.TrimSpace(event.Content) != "" {
 				thinkingEvents++
+				if !inThinkingSegment {
+					thinkingCount++
+					inThinkingSegment = true
+				}
 				refreshCardData(p)
 			}
 			if hasRichCard {
@@ -7394,9 +7410,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				}
 				cardContextLeft = footerContext
-				if status := e.buildClaudeStatusLineFooter(replyAgent, state.agentSession, workspaceDir, turnStart, toolCount, thinkingEvents); status != "" {
+				if status := e.buildClaudeStatusLineFooter(replyAgent, state.agentSession, workspaceDir, turnStart, toolCount, thinkingEvents, thinkingCount); status != "" {
 					statusFooter = status
-				} else if footer := e.buildReplyFooter(replyAgent, state.agentSession, workspaceDir, footerContext, turnStart, toolCount, thinkingEvents); footer != "" {
+				} else if footer := e.buildReplyFooter(replyAgent, state.agentSession, workspaceDir, footerContext, turnStart, toolCount, thinkingEvents, thinkingCount); footer != "" {
 					statusFooter = footer
 					legacyStatusFooter = footer
 				}
@@ -7748,6 +7764,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				segmentStart = 0
 				toolCount = 0
 				thinkingEvents = 0
+				thinkingCount = 0
+				inThinkingSegment = false
 				cardContextLeft = ""
 				turnStart = time.Now()
 				firstEventLogged = false
@@ -9194,15 +9212,18 @@ func (e *Engine) commandWorkDir(agent Agent, msg *Message) string {
 // contextLeft is the legacy status text (e.g. "[ctx: ~7%]" or "100% left"); it
 // is used as a fallback source for {{.Ctx}} when the session exposes no real
 // context usage.
-func (e *Engine) buildFooterTemplateData(session AgentSession, agent Agent, workspaceDir, contextLeft string, turnStart time.Time, toolCount int, thinkingEvents ...int) footerTemplateData {
+func (e *Engine) buildFooterTemplateData(session AgentSession, agent Agent, workspaceDir, contextLeft string, turnStart time.Time, toolCounts ...int) footerTemplateData {
+	toolCount := footerToolCount(toolCounts)
 	data := footerTemplateData{
 		Model:              strings.TrimSpace(replyFooterModel(session, agent)),
 		Effort:             strings.TrimSpace(replyFooterReasoningEffort(session, agent)),
 		Workdir:            replyFooterWorkDir(session, agent, workspaceDir),
 		ToolCalls:          formatFooterToolCalls(toolCount),
 		ToolCallsText:      e.footerToolCallsSegment(toolCount),
-		ThinkingEvents:     formatFooterToolCalls(footerToolCount(thinkingEvents)),
-		ThinkingEventsText: e.footerThinkingEventsSegment(footerToolCount(thinkingEvents)),
+		ThinkingEvents:     formatFooterToolCalls(footerThinkingEventCount(toolCounts)),
+		ThinkingEventsText: e.footerThinkingEventsSegment(footerThinkingEventCount(toolCounts)),
+		ThinkingCount:      formatFooterToolCalls(footerThinkingCount(toolCounts)),
+		ThinkingCountText:  e.footerThinkingCountSegment(footerThinkingCount(toolCounts)),
 	}
 	if !turnStart.IsZero() {
 		data.Elapsed = formatElapsed(time.Since(turnStart), false, e.i18n.CurrentLang())
@@ -9258,7 +9279,7 @@ func (e *Engine) buildReplyFooter(agent Agent, session AgentSession, workspaceDi
 	// falls through to the legacy format below, matching the graceful
 	// degradation used by buildClaudeStatusLineFooter.
 	if e.footerTemplate != "" {
-		if s := e.renderFooterTemplate(e.buildFooterTemplateData(session, agent, workspaceDir, contextLeft, turnStart, toolCount, thinkingEvents)); s != "" {
+		if s := e.renderFooterTemplate(e.buildFooterTemplateData(session, agent, workspaceDir, contextLeft, turnStart, toolCounts...)); s != "" {
 			return s
 		}
 	}
@@ -9860,6 +9881,8 @@ func (e *Engine) buildClaudeStatusLineFooter(agent Agent, session AgentSession, 
 			ToolCallsText:      e.footerToolCallsSegment(footerToolCount(toolCounts)),
 			ThinkingEvents:     formatFooterToolCalls(footerThinkingEventCount(toolCounts)),
 			ThinkingEventsText: e.footerThinkingEventsSegment(footerThinkingEventCount(toolCounts)),
+			ThinkingCount:      formatFooterToolCalls(footerThinkingCount(toolCounts)),
+			ThinkingCountText:  e.footerThinkingCountSegment(footerThinkingCount(toolCounts)),
 		}
 		if s := e.renderFooterTemplate(data); s != "" {
 			return s
@@ -9944,6 +9967,8 @@ type footerTemplateData struct {
 	ToolCallsText      string // localized full label and count (e.g. "tools 3"); empty when zero
 	ThinkingEvents     string // count of nonempty EventThinking events, empty when zero
 	ThinkingEventsText string // localized count (e.g. "thinking events 3"), empty when zero
+	ThinkingCount      string // observable thinking segments, empty when zero
+	ThinkingCountText  string // localized segment count, empty when zero
 }
 
 // Zero calls are omitted, including in optional custom footer templates.
@@ -9978,6 +10003,26 @@ func (e *Engine) footerThinkingEventsSegment(n int) string {
 		i18n = NewI18n(LangEnglish)
 	}
 	return i18n.Tf(MsgFooterThinkingEvents, count)
+}
+
+func (e *Engine) footerThinkingCountSegment(n int) string {
+	count := formatFooterToolCalls(n)
+	if count == "" {
+		return ""
+	}
+	i18n := e.i18n
+	if i18n == nil {
+		i18n = NewI18n(LangEnglish)
+	}
+	return i18n.Tf(MsgFooterThinkingCount, count)
+}
+
+// The third optional counter is the number of observable thinking segments.
+func footerThinkingCount(counts []int) int {
+	if len(counts) < 3 {
+		return 0
+	}
+	return counts[2]
 }
 
 // The second optional counter is the number of nonempty thinking events.
