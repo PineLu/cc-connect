@@ -112,6 +112,15 @@ type RichCardCountsRenderer interface {
 // CardTemplateSetter is an optional platform capability for card preview and
 // header templates. Implementations must treat the supplied strings as
 // immutable configuration and keep per-message render data local to each call.
+// CardHeaderOptions adds optional header decoration without changing existing platform contracts.
+type CardHeaderOptions struct {
+	Style, TagTemplate string
+}
+
+type CardHeaderTemplateSetter interface {
+	SetCardTemplatesWithHeaderOptions(summaryTemplate, headerTemplate string, headerMaxLen int, options CardHeaderOptions)
+}
+
 type CardTemplateSetter interface {
 	SetCardTemplates(summaryTemplate, headerTemplate string, headerMaxLen int)
 }

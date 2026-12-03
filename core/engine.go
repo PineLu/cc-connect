@@ -1136,11 +1136,15 @@ func (e *Engine) cardTemplateData(agent Agent, session AgentSession, workspaceDi
 
 // SetCardTemplates applies immutable card template settings to platforms that
 // expose the optional card-template capability.
-func (e *Engine) SetCardTemplates(summaryTemplate, headerTemplate string, headerMaxLen int) {
+func (e *Engine) SetCardTemplates(summaryTemplate, headerTemplate string, headerMaxLen int, options ...CardHeaderOptions) {
 	if headerMaxLen < 0 {
 		headerMaxLen = 32
 	}
 	for _, p := range e.platforms {
+		if setter, ok := p.(CardHeaderTemplateSetter); ok && len(options) > 0 {
+			setter.SetCardTemplatesWithHeaderOptions(summaryTemplate, headerTemplate, headerMaxLen, options[0])
+			continue
+		}
 		if setter, ok := p.(CardTemplateSetter); ok {
 			setter.SetCardTemplates(summaryTemplate, headerTemplate, headerMaxLen)
 		}

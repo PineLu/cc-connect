@@ -159,6 +159,10 @@ level = "info" # debug, info, warn, error
 # card_summary_template = "{{if .Agent}}{{.Agent}} · {{end}}{{.Summary}}"
 # card_header_template = "{{.StatusText}}{{if .Elapsed}} · {{.Elapsed}}{{end}}"
 # card_header_max_len = 32
+# card_header_style = "legacy" # legacy (default) or avatar (bot avatar)
+# card_header_tag_template = "{{.Elapsed}}" # optional grey tag; empty disables
+# Tag uses the existing header template variables; independent of avatar style.
+# Bot avatar keys are persisted under data_dir/cache/feishu; status colours are unchanged. Header/Tag/Summary also support {{.BotName}}.
 # Go text/template fields: summary = Agent, Model, Effort, Elapsed, FirstLine,
 # Summary, Ctx; header = Status, StatusText, Elapsed, Ctx, Tools, ToolCallsText,
 # Thinking, ThinkingEventsText, Model, Effort, Agent. Empty project strings

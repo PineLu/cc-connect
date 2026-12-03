@@ -3757,3 +3757,21 @@ func TestValidateRichActivityMode(t *testing.T) {
 		t.Fatalf("valid project value rejected: %v", err)
 	}
 }
+
+func TestEffectiveCardHeaderOptions(t *testing.T) {
+	style, tag, legacy, empty, bad := "avatar", "{{.Elapsed}}", "legacy", "", "invalid"
+	cfg := &Config{Display: DisplayConfig{CardHeaderStyle: &style, CardHeaderTagTemplate: &tag}}
+	if s, tg := EffectiveCardHeaderOptions(nil, nil); s != "legacy" || tg != "" {
+		t.Fatal("default changed")
+	}
+	if s, tg := EffectiveCardHeaderOptions(cfg, nil); s != style || tg != tag {
+		t.Fatal("global not inherited")
+	}
+	p := &ProjectConfig{Display: &DisplayConfig{CardHeaderStyle: &legacy, CardHeaderTagTemplate: &empty}}
+	if s, tg := EffectiveCardHeaderOptions(cfg, p); s != "legacy" || tg != "" {
+		t.Fatal("project opt out not respected")
+	}
+	if err := validateDisplayConfig("display", &DisplayConfig{CardHeaderStyle: &bad}); err == nil {
+		t.Fatal("invalid style accepted")
+	}
+}

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Feishu/Lark**: Optional robot avatar and independently templated neutral header tag, with global/project overrides and shared persistent image-key caching. Header, tag and summary templates support `{{.BotName}}` from existing bot-info metadata. Status colors, streaming body, and default card behavior are preserved.
 - Add inherited Feishu card summary/header templates with explicit empty project overrides, Unicode header truncation, and fail-open rendering. Wire settings on startup and config reload; use immutable per-turn metadata for agent/model/effort/context/elapsed/counters. Preserve custom summaries through legacy footer finalization, progress incremental updates, and rich fallback; preserve existing previews when only the header is customized. Validated default compatibility, independent preview/header rendering, and turn metadata in production on Hermes ACP rich counts-only, rich full, legacy progress card, and legacy stream paths; all six client acceptance cases passed. Stop/error and oversize fallback have automated coverage.
 
 ## Local fork: upstream sync and production validation (2026-12-02)

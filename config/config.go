@@ -219,20 +219,22 @@ const (
 
 // DisplayConfig controls how intermediate messages (thinking, tool output) are shown.
 type DisplayConfig struct {
-	Mode                 *string `toml:"mode"`               // "full" (default), "compact", or "quiet"
-	CardMode             *string `toml:"card_mode"`          // "legacy" (default) or "rich" (Card 2.0 Feishu)
-	RichActivityMode     *string `toml:"rich_activity_mode"` // "full" (default) or "counts_only" for active rich cards
-	CardSummaryTemplate  *string `toml:"card_summary_template,omitempty"`
-	CardHeaderTemplate   *string `toml:"card_header_template,omitempty"`
-	CardHeaderMaxLen     *int    `toml:"card_header_max_len,omitempty"`
-	ThinkingMessages     *bool   `toml:"thinking_messages"`      // whether thinking messages are shown; default true
-	ThinkingMaxLen       *int    `toml:"thinking_max_len"`       // max chars for thinking messages; 0 = no truncation; default 300
-	ToolMaxLen           *int    `toml:"tool_max_len"`           // max chars for tool use messages; 0 = no truncation; default 500
-	ToolMessages         *bool   `toml:"tool_messages"`          // whether tool progress messages are shown; default true
-	HistoryMaxLen        *int    `toml:"history_max_len"`        // max chars per /history entry; 0 = no truncation; default 1000
-	ShowContextIndicator *bool   `toml:"show_context_indicator"` // whether [ctx: ~N%] suffix is shown; default true
-	ReplyFooter          *bool   `toml:"reply_footer"`           // whether Codex-like footer is shown; default true
-	HideAgentFooter      *bool   `toml:"hide_agent_footer"`      // strip agent-emitted model/token footer lines; default false
+	Mode                  *string `toml:"mode"`               // "full" (default), "compact", or "quiet"
+	CardMode              *string `toml:"card_mode"`          // "legacy" (default) or "rich" (Card 2.0 Feishu)
+	RichActivityMode      *string `toml:"rich_activity_mode"` // "full" (default) or "counts_only" for active rich cards
+	CardSummaryTemplate   *string `toml:"card_summary_template,omitempty"`
+	CardHeaderTemplate    *string `toml:"card_header_template,omitempty"`
+	CardHeaderStyle       *string `toml:"card_header_style,omitempty"`
+	CardHeaderTagTemplate *string `toml:"card_header_tag_template,omitempty"`
+	CardHeaderMaxLen      *int    `toml:"card_header_max_len,omitempty"`
+	ThinkingMessages      *bool   `toml:"thinking_messages"`      // whether thinking messages are shown; default true
+	ThinkingMaxLen        *int    `toml:"thinking_max_len"`       // max chars for thinking messages; 0 = no truncation; default 300
+	ToolMaxLen            *int    `toml:"tool_max_len"`           // max chars for tool use messages; 0 = no truncation; default 500
+	ToolMessages          *bool   `toml:"tool_messages"`          // whether tool progress messages are shown; default true
+	HistoryMaxLen         *int    `toml:"history_max_len"`        // max chars per /history entry; 0 = no truncation; default 1000
+	ShowContextIndicator  *bool   `toml:"show_context_indicator"` // whether [ctx: ~N%] suffix is shown; default true
+	ReplyFooter           *bool   `toml:"reply_footer"`           // whether Codex-like footer is shown; default true
+	HideAgentFooter       *bool   `toml:"hide_agent_footer"`      // strip agent-emitted model/token footer lines; default false
 }
 
 // StreamPreviewConfig controls real-time streaming preview in IM.
@@ -1238,9 +1240,35 @@ func (c *Config) validateInternal(permissive bool) error {
 	return nil
 }
 
+// EffectiveCardHeaderOptions resolves the independent avatar and tag settings.
+func EffectiveCardHeaderOptions(cfg *Config, proj *ProjectConfig) (style, tag string) {
+	style = "legacy"
+	apply := func(d *DisplayConfig) {
+		if d == nil {
+			return
+		}
+		if d.CardHeaderStyle != nil {
+			style = *d.CardHeaderStyle
+		}
+		if d.CardHeaderTagTemplate != nil {
+			tag = *d.CardHeaderTagTemplate
+		}
+	}
+	if cfg != nil {
+		apply(&cfg.Display)
+	}
+	if proj != nil {
+		apply(proj.Display)
+	}
+	return
+}
+
 func validateDisplayConfig(prefix string, display *DisplayConfig) error {
 	if display == nil {
 		return nil
+	}
+	if display.CardHeaderStyle != nil && *display.CardHeaderStyle != "legacy" && *display.CardHeaderStyle != "avatar" {
+		return fmt.Errorf("config: %s.card_header_style must be legacy or avatar", prefix)
 	}
 	if display.CardHeaderMaxLen != nil && *display.CardHeaderMaxLen < 0 {
 		return fmt.Errorf("config: %s.card_header_max_len must be >= 0", prefix)

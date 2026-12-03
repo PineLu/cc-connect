@@ -396,6 +396,19 @@ card_header_max_len = 32
 Done 标题。没有摘要配置或渲染失败时沿用旧行为；若仅启用 Header 模板导致旧标题改变，则将旧标题作为预览摘要兜底。模板覆盖普通卡片回复、Rich 卡片和 progress card；纯文本消息保持原样。progress card 使用现有增量更新同步摘要。
 已通过 Hermes ACP 的 rich counts_only、rich full、legacy progress card 与 legacy 流式正文的飞书客户端验收；停止/错误、超限回退等边界目前以自动化测试覆盖为主。
 
+#### 机器人头像与 Header Tag
+
+```toml
+[projects.display]
+card_header_style = "avatar"
+card_header_template = "{{.StatusText}}"
+card_header_tag_template = "{{.Elapsed}}"
+```
+
+新增字段逐项继承全局 `[display]`。默认 `card_header_style = "legacy"`，不显示机器人头像；设为 `avatar` 后使用发送消息的机器人头像，无需配置图片 URL。Tag 模板独立启用，legacy 也可使用；空字符串关闭继承。Tag 复用现有 Header 模板变量，固定使用飞书原生灰色标签（neutral），按 Unicode rune 最多 20 个字符，空值或模板异常时省略。普通无 Header 卡片不新增 Header。完成态保持原有绿色，其余状态颜色不变。三个模板均可使用 `{{.BotName}}`（发送机器人的 app_name），复用已有 bot-info 内存缓存，无缓存时为空，不依赖头像开关；不增加专用 API 请求。
+
+头像从已有 bot/v3/info 获取，按平台域名、app_id、bot open_id 隔离缓存，保存到 `data_dir/cache/feishu/bot-avatars.json`。同一机器人跨项目、重启可复用 image_key；后台成功检查后 24 小时内复用，超过该间隔异步检查内容 SHA-256，内容不变不重新上传。失败保留已知有效 Key 或降级无头像；明确的 Key 失效才清除并限频恢复。缓存损坏时不自动覆盖，避免重复上传，请备份后手动修复或移除损坏文件。不要依赖图片上传的幂等性。渲染不下载图片、不新增流式刷新请求。
+
 #### 状态刷新与异常处理
 
 - **运行态合并刷新**：`counts_only` 每个任务使用独立的后台卡片更新器，只保留最新状态。思考/工具计数的整卡更新约每 2 秒最多一次，未收到新事件时不会空刷新；CardKit 的正文文本更新仍尽量以约 200ms 间隔流式发送，且与整卡更新串行，不阻塞 ACP 事件消费。实际刷新速度取决于飞书接口；耗时标题是最近一次整卡更新的时间，不是持续计时器。短任务可能直接从首帧进入完成态，中间不显示全部计数，**最终 Footer 仍使用准确事件总数**。

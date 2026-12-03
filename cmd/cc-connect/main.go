@@ -419,7 +419,8 @@ func main() {
 
 		engine := core.NewEngine(proj.Name, agent, platforms, sessionFile, lang)
 		cardSummaryTemplate, cardHeaderTemplate, cardHeaderMaxLen := config.EffectiveCardTemplates(cfg, &proj)
-		engine.SetCardTemplates(cardSummaryTemplate, cardHeaderTemplate, cardHeaderMaxLen)
+		cardHeaderStyle, cardHeaderTag := config.EffectiveCardHeaderOptions(cfg, &proj)
+		engine.SetCardTemplates(cardSummaryTemplate, cardHeaderTemplate, cardHeaderMaxLen, core.CardHeaderOptions{Style: cardHeaderStyle, TagTemplate: cardHeaderTag})
 		// Wire display settings including show_context_indicator and reply_footer
 		// Global [display] config can be overridden by project-level settings
 		mode, thinkingMessages, toolMessages, _, _, showCtx, showFooter, _ := config.EffectiveDisplay(cfg, &proj)
@@ -1890,7 +1891,8 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		HideAgentFooter:  hideAgentFooter,
 	})
 	cardSummaryTemplate, cardHeaderTemplate, cardHeaderMaxLen := config.EffectiveCardTemplates(cfg, proj)
-	engine.SetCardTemplates(cardSummaryTemplate, cardHeaderTemplate, cardHeaderMaxLen)
+	cardHeaderStyle, cardHeaderTag := config.EffectiveCardHeaderOptions(cfg, proj)
+	engine.SetCardTemplates(cardSummaryTemplate, cardHeaderTemplate, cardHeaderMaxLen, core.CardHeaderOptions{Style: cardHeaderStyle, TagTemplate: cardHeaderTag})
 	result.DisplayUpdated = true
 
 	// Wire show_context_indicator and reply_footer from display config

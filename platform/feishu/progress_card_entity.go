@@ -381,7 +381,7 @@ func (p *Platform) updateProgressCardEntity(ctx context.Context, h *feishuPrevie
 	if h.progress == nil {
 		return false, nil
 	}
-	summary, _ := renderProgressCardSummary(p.cardTemplates.Load(), payload, h.cardTemplateSnapshot(ctx))
+	summary, _ := renderProgressCardSummary(p.cardTemplates.Load(), payload, h.cardTemplateSnapshot(ctx), p.botName())
 	actions, next := progressCardUpdate(h.progress, payload, summary)
 	if len(actions) == 0 {
 		return true, nil
