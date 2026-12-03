@@ -9768,6 +9768,7 @@ type richCardOptions struct {
 	titleSuffix     string
 	avatarKey       string
 	botName         string
+	toolTitleFormat string
 }
 
 // buildRichCard renders a Card 2.0 "single-card" turn with collapsible
@@ -9852,12 +9853,21 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 			))
 		}
 		if len(toolSteps) > 0 {
+			// Keep counting the same visible lane entries as before. Only its
+			// title is localized, using the turn language when available.
+			format := core.NewI18n(metadata.Lang).T(core.MsgCardExecutionSteps)
+			if metadata.Lang == core.LangAuto && len(options) > 0 && options[0].toolTitleFormat != "" {
+				format = options[0].toolTitleFormat
+			}
 			panelMaps = append(panelMaps, buildRichPanel(
-				richLaneTitle("Tools", len(toolSteps)),
+				fmt.Sprintf(format, len(toolSteps)),
 				richPanelElements(toolSteps, "No tool steps"),
 			))
 		}
-		if len(panelMaps) == 0 && streaming && status != core.CardStatusWaitingPermission {
+		// The engine only emits Thinking status in full mode when thinking
+		// messages are enabled. Do not invent a reasoning panel for ordinary
+		// answer streaming, hidden activity, or permission waits.
+		if len(panelMaps) == 0 && streaming && status == core.CardStatusThinking && strings.TrimSpace(markdown) == "" {
 			panelMaps = append(panelMaps, buildRichPanel("Reasoning", richPanelElements(nil, "Thinking...")))
 		}
 	}
@@ -10161,7 +10171,8 @@ func (p *Platform) BuildRichCardWithTemplateData(status core.CardStatus, title s
 	}
 	return buildRichCard(status, title, steps, markdown, streaming, statusFooter, richCardOptions{
 		streamingConfig: p.streamingConfig, cardTemplates: p.cardTemplates.Load(), metadata: data, avatarKey: p.botAvatarKey(), botName: p.botName(),
-		countsOnly: countsOnly, thinkingEvents: data.ThinkingEvents, toolCalls: data.ToolCalls, titleSuffix: title,
+		toolTitleFormat: p.localize(core.MsgCardExecutionSteps, "Tools (%d)"),
+		countsOnly:      countsOnly, thinkingEvents: data.ThinkingEvents, toolCalls: data.ToolCalls, titleSuffix: title,
 	})
 }
 

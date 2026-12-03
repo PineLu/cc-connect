@@ -200,6 +200,7 @@ const (
 	MsgCardStopped               MsgKey = "card_stopped"
 	MsgCardStatusWorking         MsgKey = "card_status_working"
 	MsgCardStatusDone            MsgKey = "card_status_done"
+	MsgCardExecutionSteps        MsgKey = "card_execution_steps"
 	MsgCardStatusError           MsgKey = "card_status_error"
 	MsgCardStatusStopped         MsgKey = "card_status_stopped"
 	MsgToolResult                MsgKey = "tool_result"
@@ -775,6 +776,7 @@ var messages = map[MsgKey]map[Language]string{
 	MsgCardStatusWorking:           {LangEnglish: "Working", LangChinese: "处理中", LangTraditionalChinese: "處理中", LangJapanese: "処理中", LangSpanish: "En curso"},
 	MsgCardStatusWaitingPermission: {LangEnglish: "Waiting for permission", LangChinese: "等待授权", LangTraditionalChinese: "等待授權", LangJapanese: "許可待ち", LangSpanish: "Esperando permiso"},
 	MsgCardStatusDone:              {LangEnglish: "Done", LangChinese: "已完成", LangTraditionalChinese: "已完成", LangJapanese: "完了", LangSpanish: "Completado"},
+	MsgCardExecutionSteps:          {LangEnglish: "Tools (%d)", LangChinese: "执行过程 · %d 步", LangTraditionalChinese: "執行過程 · %d 步", LangJapanese: "実行過程 · %d ステップ", LangSpanish: "Ejecución · Pasos: %d"},
 	MsgCardStatusError:             {LangEnglish: "Error", LangChinese: "失败", LangTraditionalChinese: "失敗", LangJapanese: "エラー", LangSpanish: "Error"},
 	MsgCardStatusStopped:           {LangEnglish: "Stopped", LangChinese: "已停止", LangTraditionalChinese: "已停止", LangJapanese: "停止済み", LangSpanish: "Detenido"},
 	MsgCardStopped: {

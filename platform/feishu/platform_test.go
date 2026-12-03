@@ -1644,6 +1644,73 @@ func TestBuildRichCard_SeparatesReasoningAndTools(t *testing.T) {
 	}
 }
 
+func TestBuildRichCard_ReasoningPlaceholderOnlyWhileThinking(t *testing.T) {
+	p := &Platform{}
+	for _, tc := range []struct {
+		name       string
+		status     core.CardStatus
+		body       string
+		streaming  bool
+		steps      []core.ToolStep
+		panelTitle string
+	}{
+		{name: "initial thinking", status: core.CardStatusThinking, streaming: true, panelTitle: "Reasoning"},
+		{name: "thinking with answer", status: core.CardStatusThinking, streaming: true, body: "answer"},
+		{name: "working empty", status: core.CardStatusWorking, streaming: true},
+		{name: "working answer", status: core.CardStatusWorking, streaming: true, body: "answer"},
+		{name: "permission", status: core.CardStatusWaitingPermission, streaming: true},
+		{name: "completed", status: core.CardStatusDone, body: "answer"},
+		{name: "stopped", status: core.CardStatusStopped, body: "answer"},
+		{name: "real reasoning", status: core.CardStatusWorking, streaming: true, body: "answer", steps: []core.ToolStep{{Kind: core.ToolStepKindThinking, Summary: "real thinking"}}, panelTitle: "Reasoning (1)"},
+		{name: "real tool", status: core.CardStatusWorking, streaming: true, body: "answer", steps: []core.ToolStep{{Kind: core.ToolStepKindTool, Name: "Bash", Summary: "pwd"}}, panelTitle: "Tools (1)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := p.BuildRichCardWithTemplateData(tc.status, "", tc.steps, tc.body, tc.streaming, "footer", false, core.CardTemplateData{ThinkingEvents: 125})
+			panels := collectCardPanels(t, raw)
+			if tc.panelTitle == "" {
+				if len(panels) != 0 {
+					t.Fatalf("unexpected placeholder: %#v", panels)
+				}
+			} else if len(panels) != 1 || cardPanelTitle(panels[0]) != tc.panelTitle {
+				t.Fatalf("panel mismatch: %#v", panels)
+			}
+			if !strings.Contains(raw, richCardMainTextElementID) || !strings.Contains(raw, "footer") {
+				t.Fatal("missing streaming body or footer")
+			}
+		})
+	}
+}
+
+func TestBuildRichCard_LocalizedExecutionPanelTitle(t *testing.T) {
+	p := &Platform{}
+	p.SetLocalizer(core.NewI18n(core.LangChinese).T)
+	steps := []core.ToolStep{
+		{Kind: core.ToolStepKindThinking, Summary: "Inspecting"},
+		{Kind: core.ToolStepKindTool, Name: "Bash", Summary: "pwd"},
+	}
+	// Legacy renderer entrypoint still has the engine localizer even when
+	// no card templates are enabled.
+	raw := p.BuildRichCard(core.CardStatusWorking, "", steps, "answer", true, "")
+	panels := collectCardPanels(t, raw)
+	if len(panels) != 2 || cardPanelTitle(panels[0]) != "Reasoning (1)" || cardPanelTitle(panels[1]) != "执行过程 · 1 步" {
+		t.Fatalf("unexpected localized panels: %#v", panels)
+	}
+	if !panelContains(t, panels[1], "pwd") {
+		t.Fatal("tool content missing")
+	}
+	// A turn's explicit language takes precedence over the live localizer.
+	raw = p.BuildRichCardWithTemplateData(core.CardStatusDone, "", append(steps, core.ToolStep{Kind: core.ToolStepKindTool, Name: "Read", Summary: "file"}), "answer", false, "", false, core.CardTemplateData{Lang: core.LangChinese})
+	panels = collectCardPanels(t, raw)
+	if len(panels) != 2 || cardPanelTitle(panels[1]) != "执行过程 · 2 步" {
+		t.Fatalf("unexpected completed panel: %#v", panels)
+	}
+	raw = p.BuildRichCardWithTemplateData(core.CardStatusDone, "", steps, "answer", false, "", false, core.CardTemplateData{Lang: core.LangEnglish})
+	panels = collectCardPanels(t, raw)
+	if len(panels) != 2 || cardPanelTitle(panels[1]) != "Tools (1)" {
+		t.Fatalf("explicit English changed: %#v", panels)
+	}
+}
+
 func TestBuildRichCard_UsesToolDescriptorsForAliases(t *testing.T) {
 	cardJSON := buildRichCard(core.CardStatusWorking, "", []core.ToolStep{
 		{Kind: core.ToolStepKindTool, Name: "web_fetch", Summary: "https://example.com/docs?token=secret"},
