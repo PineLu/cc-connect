@@ -1,7 +1,9 @@
 package acp
 
 import (
+	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -356,5 +358,85 @@ func TestMapSessionUpdate_ParallelFailureOutOfOrder(t *testing.T) {
 		if len(evs) != 1 || evs[0].SessionID != "s" || evs[0].ToolCallID != ids[i] || evs[0].ToolStatus != statuses[i] {
 			t.Fatalf("event %d: %+v", i, evs)
 		}
+	}
+}
+
+func TestACPCommandRawOutputOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, status, text, wantStatus string
+		wantOutcome                          int // -1 unknown, 0 failed, 1 success
+		wantExit                             int
+		wantFinished                         bool
+	}{
+		{"observed successful shell", "shell", "completed", "Stdout: CC_PROBE_OK\nStderr: (empty)\nExit Code: 0\nSignal: (none)", "completed", 1, 0, true},
+		{"observed failed shell", "shell", "completed", "Stdout: CC_PROBE_FAIL\nStderr: (empty)\nExit Code: 7\nSignal: (none)", "failed", 0, 7, true},
+		{"Bash alias and CRLF", "Bash", "completed", "Stdout: fail\r\nStderr: (empty)\r\nExit Code: 7\r\nSignal: (none)", "failed", 0, 7, true},
+		{"background result", "shell", "completed", "Status: Running in background with task_id: probe\nThe command is still running.", "unknown", -1, 0, true},
+		{"error words in successful stdout", "shell", "completed", "Stdout: error Exit Code: 7\nStderr: (empty)\nExit Code: 0\nSignal: (none)", "completed", 1, 0, true},
+		{"missing footer", "shell", "completed", "Stdout: Exit Code: 7\nStderr: (empty)", "unknown", -1, 0, true},
+		{"malformed footer", "shell", "completed", "Stdout: error\nStderr: (empty)\nExit Code: invalid\nSignal: (none)", "unknown", -1, 0, true},
+		{"signaled shell", "shell", "completed", "Stdout: (empty)\nStderr: (empty)\nExit Code: 0\nSignal: SIGTERM", "failed", 0, 0, true},
+		{"explicit failed wins", "shell", "failed", "Stdout: output\nStderr: (empty)\nExit Code: 0\nSignal: (none)", "failed", 0, 0, true},
+		{"partial output cannot finish", "shell", "in_progress", "Stdout: partial\nStderr: (empty)\nExit Code: 7\nSignal: (none)", "in_progress", -1, 0, false},
+		{"non-shell content not parsed", "read", "completed", "Stdout: file content\nStderr: (empty)\nExit Code: 7\nSignal: (none)", "completed", -1, 0, false},
+		{"long error keeps exit metadata", "shell", "completed", "Stdout: " + strings.Repeat("错误", 600) + "\nStderr: (empty)\nExit Code: 7\nSignal: (none)", "failed", 0, 7, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{"sessionId": "s1", "update": map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": tc.status, "rawOutput": map[string]string{"type": "text", "text": tc.text}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			evs := mapSessionUpdate("", raw, tc.tool)
+			if len(evs) != 1 {
+				t.Fatalf("events: %+v", evs)
+			}
+			ev := evs[0]
+			if ev.ToolStatus != tc.wantStatus || ev.ToolFinished != tc.wantFinished || ev.ToolCallID != "c1" || ev.SessionID != "s1" {
+				t.Fatalf("incorrect lifecycle: %+v", ev)
+			}
+			if tc.wantOutcome < 0 {
+				if ev.ToolSuccess != nil || ev.ToolExitCode != nil {
+					t.Fatalf("invented outcome: %+v", ev)
+				}
+			} else {
+				if ev.ToolSuccess == nil || *ev.ToolSuccess != (tc.wantOutcome == 1) || ev.ToolExitCode == nil || *ev.ToolExitCode != tc.wantExit {
+					t.Fatalf("incorrect outcome: %+v", ev)
+				}
+				if tc.wantOutcome == 0 && !strings.HasPrefix(ev.Content, "Exit Code: ") {
+					t.Fatalf("missing error summary: %+v", ev)
+				}
+			}
+		})
+	}
+}
+
+func TestACPCommandRawOutputParallelNotifications(t *testing.T) {
+	s := &acpSession{ctx: context.Background(), events: make(chan core.Event, 16), toolInputByID: make(map[string]string)}
+	notify := func(update string) core.Event {
+		t.Helper()
+		s.onNotification("session/update", json.RawMessage(`{"sessionId":"s1","update":`+update+`}`))
+		select {
+		case ev := <-s.events:
+			return ev
+		default:
+			t.Fatal("missing tool event")
+			return core.Event{}
+		}
+	}
+	notify(`{"sessionUpdate":"tool_call","toolCallId":"a","kind":"other","title":"Bash","status":"in_progress","rawInput":{}}`)
+	notify(`{"sessionUpdate":"tool_call","toolCallId":"b","kind":"other","title":"Bash","status":"in_progress","rawInput":{}}`)
+	notify(`{"sessionUpdate":"tool_call","toolCallId":"a","kind":"execute","title":"printf OK","status":"pending","rawInput":{"command":"printf OK"}}`)
+	notify(`{"sessionUpdate":"tool_call","toolCallId":"b","kind":"execute","title":"exit 7","status":"pending","rawInput":{"command":"exit 7"}}`)
+	failed := notify(`{"sessionUpdate":"tool_call_update","toolCallId":"b","status":"completed","rawOutput":{"type":"text","text":"Stdout: FAIL\nStderr: (empty)\nExit Code: 7\nSignal: (none)"}}`)
+	if failed.ToolCallID != "b" || failed.ToolName != "shell" || failed.ToolStatus != "failed" || failed.ToolSuccess == nil || *failed.ToolSuccess || failed.ToolExitCode == nil || *failed.ToolExitCode != 7 {
+		t.Fatalf("failed result misclassified: %+v", failed)
+	}
+	success := notify(`{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":{"type":"text","text":"Stdout: OK\nStderr: (empty)\nExit Code: 0\nSignal: (none)"}}`)
+	if success.ToolCallID != "a" || success.ToolName != "shell" || success.ToolStatus != "completed" || success.ToolSuccess == nil || !*success.ToolSuccess {
+		t.Fatalf("success result misclassified: %+v", success)
+	}
+	legacy := mapSessionUpdate("", json.RawMessage(`{"sessionId":"s1","update":{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed"}}`), "shell")
+	if len(legacy) != 1 || legacy[0].ToolStatus != "completed" {
+		t.Fatalf("standard ACP without the vendor envelope regressed: %+v", legacy)
 	}
 }

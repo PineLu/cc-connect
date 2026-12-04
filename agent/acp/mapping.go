@@ -3,6 +3,7 @@ package acp
 import (
 	"encoding/json"
 	"log/slog"
+	"strconv"
 	"strings"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -149,6 +150,7 @@ func mapToolCallUpdate(sessionID string, update json.RawMessage, toolName string
 		Kind       string          `json:"kind"`
 		Status     string          `json:"status"`
 		RawInput   json.RawMessage `json:"rawInput"`
+		RawOutput  json.RawMessage `json:"rawOutput"`
 		Content    []struct {
 			Type    string `json:"type"`
 			Content struct {
@@ -177,7 +179,7 @@ func mapToolCallUpdate(sessionID string, update json.RawMessage, toolName string
 	if u.ToolCallID == "" && body == "" {
 		return nil
 	}
-	return []core.Event{{
+	event := core.Event{
 		Type:       core.EventToolResult,
 		ToolName:   toolName,
 		ToolInput:  input,
@@ -185,7 +187,72 @@ func mapToolCallUpdate(sessionID string, update json.RawMessage, toolName string
 		ToolStatus: status,
 		Content:    truncateRunes(body, 800),
 		SessionID:  sessionID,
-	}}
+	}
+	normalizeACPCommandResult(&event, u.RawOutput)
+	return []core.Event{event}
+}
+
+// normalizeACPCommandResult handles the ACP text rawOutput envelope observed
+// on shell calls (including CodeBuddy). Its completed lifecycle status can
+// accompany a nonzero exit code or a still-running background command.
+// Interpret only terminal shell results and the envelope's final metadata,
+// never arbitrary output text, input, or other tools' file contents.
+func normalizeACPCommandResult(event *core.Event, raw json.RawMessage) {
+	if acpToolKindName(event.ToolName) != "shell" ||
+		(event.ToolStatus != "completed" && event.ToolStatus != "failed") {
+		return
+	}
+	var output struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &output) != nil || output.Type != "text" {
+		// Other ACP result shapes retain their protocol status.
+		return
+	}
+	event.ToolFinished = true
+	text := strings.TrimSpace(strings.ReplaceAll(output.Text, "\r\n", "\n"))
+	code, signaled, ok := acpCommandExitMetadata(text)
+	if !ok {
+		// No trustworthy command exit metadata in this envelope: the call
+		// ended, but a background command may still be running.
+		if event.ToolStatus == "completed" {
+			event.ToolStatus = "unknown"
+		} else if text != "" {
+			event.Content = truncateRunes(text, 800)
+		}
+		return
+	}
+	success := event.ToolStatus != "failed" && code == 0 && !signaled
+	event.ToolExitCode, event.ToolSuccess = &code, &success
+	if !success {
+		event.ToolStatus = "failed"
+		// Keep the exit code visible even with a very short result limit.
+		event.Content = truncateRunes("Exit Code: "+strconv.Itoa(code)+"\n"+text, 800)
+	}
+}
+
+// acpCommandExitMetadata recognizes the observed stdout/stderr envelope with
+// an anchored two-line exit-code/signal footer. Do not scan stdout for tokens
+// such as "error" or "exit code"; those can be arbitrary command output.
+func acpCommandExitMetadata(text string) (code int, signaled, ok bool) {
+	if !strings.HasPrefix(text, "Stdout: ") || !strings.Contains(text, "\nStderr: ") {
+		return 0, false, false
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) < 4 {
+		return 0, false, false
+	}
+	exitLine, signalLine := lines[len(lines)-2], lines[len(lines)-1]
+	if !strings.HasPrefix(exitLine, "Exit Code: ") || !strings.HasPrefix(signalLine, "Signal: ") {
+		return 0, false, false
+	}
+	code, err := strconv.Atoi(strings.TrimPrefix(exitLine, "Exit Code: "))
+	signal := strings.TrimPrefix(signalLine, "Signal: ")
+	if err != nil || signal == "" {
+		return 0, false, false
+	}
+	return code, signal != "(none)", true
 }
 
 func extractToolCallContentText(blocks []struct {
