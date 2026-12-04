@@ -47,6 +47,10 @@ type Platform interface {
 // ErrNotSupported indicates a platform doesn't support a particular operation.
 var ErrNotSupported = errors.New("operation not supported by this platform")
 
+// ErrCardCapacityExceeded means the platform explicitly rejected a card for
+// capacity reasons. A replacement message may safely use a reduced format.
+var ErrCardCapacityExceeded = errors.New("card capacity exceeded")
+
 // ErrMaybeDelivered marks a send error where the platform reported a failure
 // but the message may in fact have reached the chat. A caller must NOT blindly
 // re-send on such an error, or it will post a second copy of the same reply.

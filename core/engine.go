@@ -6189,6 +6189,46 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		}
 		return p.(RichCardSupporter).BuildRichCard(status, title, steps, body, streaming, footer)
 	}
+	sendRejectedRichCard := func(p Platform, rc any, card string, updateErr error) error {
+		if errors.Is(updateErr, ErrCardCapacityExceeded) {
+			if fallback, ok := p.(CardCapacityFallbackSender); ok {
+				return fallback.SendCardCapacityFallback(e.ctx, rc, card)
+			}
+		}
+		return p.Send(e.ctx, rc, card)
+	}
+	// Stop/error and frozen permission segments use the same platform-owned
+	// body splitting as successful completion. Only retry as a new message
+	// when the platform explicitly rejected the update for capacity reasons.
+	finishRichCardSegment := func(p Platform, rc any, updater MessageUpdater, handle any, status CardStatus, title string, steps []ToolStep, body, footer string, countsOnly bool) error {
+		parts := []string{body}
+		if splitter, ok := p.(MarkdownTableSplitter); ok {
+			parts = splitter.SplitMarkdownByTables(body)
+		}
+		for i, part := range parts {
+			lane := steps
+			if i > 0 {
+				lane = nil
+			}
+			card := renderRichCard(p, status, title, lane, part, false, footer, countsOnly)
+			if i == 0 {
+				if err := updater.UpdateMessage(e.ctx, handle, card); err == nil {
+					continue
+				} else if !errors.Is(err, ErrCardCapacityExceeded) {
+					return err
+				} else {
+					if sendErr := sendRejectedRichCard(p, rc, card, err); sendErr != nil {
+						return sendErr
+					}
+					continue
+				}
+			}
+			if err := p.Send(e.ctx, rc, card); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	workspaceRenderer := func(content string) string {
 		return e.renderOutgoingContentForWorkspace(state.platform, content, workspaceDir)
 	}
@@ -6232,9 +6272,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// The card handle is owned by this turn's event loop, not the shared
 	// interactive state. Finalize it here when /stop (including the card action)
 	// closes stopCh, so a newly resumed turn cannot be patched accidentally.
+	stoppedRichCardFinalized := false
 	finalizeStoppedCard := func() {
 		stopCountsCardUpdates()
-		if cardMessageID == nil || e.display.CardMode != "rich" {
+		if stoppedRichCardFinalized || cardMessageID == nil || e.display.CardMode != "rich" {
 			return
 		}
 		p := state.platform
@@ -6274,9 +6315,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// must retain the accumulated tool/reasoning panels in the final card.
 			steps = nil
 		}
-		card := renderRichCard(p, CardStatusStopped, e.i18n.T(MsgCardStopped), steps, body, false, footer, countsOnly)
-		if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
+		if err := finishRichCardSegment(p, replyCtx, updater, cardMessageID, CardStatusStopped, e.i18n.T(MsgCardStopped), steps, body, footer, countsOnly); err != nil {
 			slog.Warn("rich card: failed to finalize stopped turn", "platform", p.Name(), "error", err)
+		} else {
+			stoppedRichCardFinalized = true
 		}
 	}
 
@@ -7089,11 +7131,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						// Preserve the previous split-card behavior when the platform
 						// cannot update the existing message.
 						if updater, ok := p.(MessageUpdater); ok {
-							frozenCard := buildResolvedRichCard(
-								CardStatusDone, "", toolSteps, richCardText(), false,
-								e.composeRichStatusFooter(false, turnStart, replyAgent, turnAgentSession, workspaceDir, toolCount, thinkingEvents),
-							)
-							if err := updater.UpdateMessage(e.ctx, cardMessageID, frozenCard); err != nil {
+							if err := finishRichCardSegment(p, replyCtx, updater, cardMessageID, CardStatusDone, "", toolSteps, resolveRichCardMarkdown(richCardText(), true), e.composeRichStatusFooter(false, turnStart, replyAgent, turnAgentSession, workspaceDir, toolCount, thinkingEvents), countsOnly); err != nil {
 								slog.Debug("rich card: failed to freeze before permission", "platform", p.Name(), "error", err)
 							}
 						}
@@ -7155,12 +7193,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.mu.Unlock()
 				if updater, ok := p.(MessageUpdater); ok {
 					if state.isStopped() || turnCancelled {
-						stoppedCard := buildResolvedRichCard(
-							CardStatusStopped, e.i18n.T(MsgCardStopped), toolSteps, richCardText(), false,
-							e.composeRichStatusFooter(false, turnStart, replyAgent, turnAgentSession, workspaceDir, toolCount, thinkingEvents),
-						)
-						if err := updater.UpdateMessage(e.ctx, cardMessageID, stoppedCard); err != nil {
+						if err := finishRichCardSegment(p, replyCtx, updater, cardMessageID, CardStatusStopped, e.i18n.T(MsgCardStopped), toolSteps, resolveRichCardMarkdown(richCardText(), true), e.composeRichStatusFooter(false, turnStart, replyAgent, turnAgentSession, workspaceDir, toolCount, thinkingEvents), countsOnly); err != nil {
 							slog.Warn("rich card: failed to mark permission-waiting card as stopped", "platform", p.Name(), "error", err)
+						} else {
+							stoppedRichCardFinalized = true
 						}
 					} else {
 						workingCard := buildResolvedRichCard(
@@ -7170,11 +7206,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						if err := updater.UpdateMessage(e.ctx, cardMessageID, workingCard); err != nil {
 							slog.Warn("rich card: failed to resume after permission; falling back to a new continuation card",
 								"platform", p.Name(), "error", err)
-							frozenCard := buildResolvedRichCard(
-								CardStatusDone, "", toolSteps, richCardText(), false,
-								e.composeRichStatusFooter(false, turnStart, replyAgent, turnAgentSession, workspaceDir, toolCount, thinkingEvents),
-							)
-							if freezeErr := updater.UpdateMessage(e.ctx, cardMessageID, frozenCard); freezeErr != nil {
+							if freezeErr := finishRichCardSegment(p, replyCtx, updater, cardMessageID, CardStatusDone, "", toolSteps, resolveRichCardMarkdown(richCardText(), true), e.composeRichStatusFooter(false, turnStart, replyAgent, turnAgentSession, workspaceDir, toolCount, thinkingEvents), countsOnly); freezeErr != nil {
 								slog.Debug("rich card: fallback freeze after resume failure also failed", "platform", p.Name(), "error", freezeErr)
 							}
 							resetRichCardSegment()
@@ -7630,7 +7662,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if updater, ok := p.(MessageUpdater); ok {
 						if err := updater.UpdateMessage(e.ctx, cardMessageID, finalCard); err != nil {
 							slog.Warn("rich card: final update failed, falling back to send", "platform", p.Name(), "error", err)
-							if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
+							if err := sendRejectedRichCard(p, replyCtx, finalCard, err); err != nil {
 								slog.Error("failed to send rich card reply", "error", err)
 								return
 							}
@@ -7950,9 +7982,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 					errBody += userMsg
 				}
-				errCard := buildResolvedRichCard(CardStatusError, "", toolSteps, errBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir, toolCount, thinkingEvents))
 				if updater, ok := p.(MessageUpdater); ok {
-					if err := updater.UpdateMessage(e.ctx, cardMessageID, errCard); err != nil {
+					if err := finishRichCardSegment(p, replyCtx, updater, cardMessageID, CardStatusError, "", toolSteps, resolveRichCardMarkdown(errBody, true), e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir, toolCount, thinkingEvents), countsOnly); err != nil {
 						slog.Debug("rich card: failed to update error card", "platform", p.Name(), "error", err)
 					} else if countsOnly {
 						userMsg = "" // Error is already visible in the updated card.

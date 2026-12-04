@@ -4902,13 +4902,26 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 	if !p.shouldUseThreadOrReplyAPI(rc) {
 		return p.sendNewMessageToChat(ctx, rc, msgType, msgBody)
 	}
-	_, err := p.replyMessage(ctx, rc, msgType, msgBody)
-	if msgType == larkim.MsgTypeInteractive {
-		if reduced, ok := p.withoutRejectedHeaderDecoration(msgBody, err); ok {
-			_, err = p.replyMessage(ctx, rc, msgType, reduced)
+	send := func(raw string) error {
+		_, err := p.replyMessage(ctx, rc, msgType, raw)
+		if msgType == larkim.MsgTypeInteractive {
+			if reduced, ok := p.withoutRejectedHeaderDecoration(raw, err); ok {
+				_, err = p.replyMessage(ctx, rc, msgType, reduced)
+			}
 		}
+		return err
 	}
-	return err
+	if msgType != larkim.MsgTypeInteractive {
+		return send(msgBody)
+	}
+	return sendRichCardWithCapacityFallback(msgBody, send, func(plain string) error {
+		raw, err := json.Marshal(map[string]string{"text": plain})
+		if err != nil {
+			return err
+		}
+		_, err = p.replyMessage(ctx, rc, larkim.MsgTypeText, string(raw))
+		return err
+	})
 }
 
 // applyCardTemplates uses one immutable template configuration per frame.
@@ -6356,13 +6369,25 @@ func (p *Platform) sendNewMessageToChat(ctx context.Context, rc replyContext, ms
 	if rc.chatID == "" {
 		return fmt.Errorf("%s: chatID is empty, cannot send new message", p.tag())
 	}
-	err := p.createMessage(ctx, rc.chatID, rc.receiveIDType, msgType, content, "send")
-	if msgType == larkim.MsgTypeInteractive {
-		if reduced, ok := p.withoutRejectedHeaderDecoration(content, err); ok {
-			err = p.createMessage(ctx, rc.chatID, rc.receiveIDType, msgType, reduced, "send")
+	send := func(raw string) error {
+		err := p.createMessage(ctx, rc.chatID, rc.receiveIDType, msgType, raw, "send")
+		if msgType == larkim.MsgTypeInteractive {
+			if reduced, ok := p.withoutRejectedHeaderDecoration(raw, err); ok {
+				err = p.createMessage(ctx, rc.chatID, rc.receiveIDType, msgType, reduced, "send")
+			}
 		}
+		return err
 	}
-	return err
+	if msgType != larkim.MsgTypeInteractive {
+		return send(content)
+	}
+	return sendRichCardWithCapacityFallback(content, send, func(plain string) error {
+		raw, err := json.Marshal(map[string]string{"text": plain})
+		if err != nil {
+			return err
+		}
+		return p.createMessage(ctx, rc.chatID, rc.receiveIDType, larkim.MsgTypeText, string(raw), "send")
+	})
 }
 
 // buildReplyMessageReqBody builds a reply body carrying a Feishu
@@ -7001,6 +7026,7 @@ type feishuPreviewHandle struct {
 	// lastRenderedCard holds the last successfully rendered full card when
 	// deduplication is enabled. Partial updates invalidate this snapshot.
 	lastRenderedCard string
+	streamFixedBytes int // bytes occupied by the last accepted card apart from main_text
 	// progress is what a progress card sent as a card entity shows, so a
 	// refresh updates it in place (progress_card_entity.go); nil otherwise.
 	progressMu sync.Mutex
@@ -7475,6 +7501,9 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 		// Im.Message.Reply and Im.Message.Create accept the {type:card,data:{card_id}}
 		// content schema (verified by direct API call); skipping Reply mode would
 		// disable cardkit-v1 streaming on every @-mention turn (the dominant case).
+		if err := richCardLocalCapacityError(cardJSON); err != nil {
+			return nil, err
+		}
 		id, err := p.createCardEntity(ctx, cardJSON)
 		if reduced, ok := p.withoutRejectedHeaderDecoration(cardJSON, err); ok {
 			cardJSON = reduced
@@ -7578,6 +7607,7 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 	}
 
 	h := &feishuPreviewHandle{messageID: msgID, chatID: chatID, cardID: cardID, progress: progress, templateData: replyCardTemplateData(ctx, rc)}
+	h.streamFixedBytes = richCardStreamFixedBytes(cardJSON)
 	if p.CardTemplatesEnabled() {
 		h.lastRenderedCard = cardJSON
 	}
@@ -7648,6 +7678,12 @@ func (p *Platform) StreamRichCardText(ctx context.Context, previewHandle any, fu
 	defer h.mu.Unlock()
 
 	if h.cardID == "" {
+		return core.ErrNotSupported
+	}
+	// If the next frame no longer fits beside the current panels, let the
+	// engine rebuild the complete card under the activity budget.
+	encoded, err := json.Marshal(fullText)
+	if err != nil || (h.streamFixedBytes > 0 && h.streamFixedBytes+len(encoded) > maxRichCardJSONBytes) || len(encoded) > maxRichCardBodyBytes {
 		return core.ErrNotSupported
 	}
 
@@ -7786,6 +7822,9 @@ func (p *Platform) replacePreviewCard(ctx context.Context, h *feishuPreviewHandl
 		return nil
 	}
 	update := func(raw string) error {
+		if err := richCardLocalCapacityError(raw); err != nil {
+			return err
+		}
 		if cardID != "" {
 			return p.updateCardEntity(ctx, h, raw)
 		}
@@ -7796,8 +7835,10 @@ func (p *Platform) replacePreviewCard(ctx context.Context, h *feishuPreviewHandl
 		cardJSON = reduced
 		err = update(cardJSON)
 	}
+	cardJSON, err = retryReducedRichCard(cardJSON, err, update)
 	if err == nil {
 		h.mu.Lock()
+		h.streamFixedBytes = richCardStreamFixedBytes(cardJSON)
 		if deduplicate {
 			h.lastRenderedCard = cardJSON
 		} else {
@@ -8303,6 +8344,8 @@ func (e *feishuCardAPIError) Is(target error) bool {
 		return e.Code == 230020
 	case errFeishuCardTableLimit:
 		return e.Code == 230099 && e.SubCode == 11310 && strings.Contains(strings.ToLower(e.Msg), "table number over limit")
+	case core.ErrCardCapacityExceeded:
+		return isRichCardCapacityRejection(e.Code, e.Msg)
 	default:
 		return false
 	}
@@ -9763,8 +9806,7 @@ type richCardOptions struct {
 // reasoning/tool panels, streaming markdown body, status-colored header, and a
 // pre-composed multi-line statusFooter (engine-owned, includes elapsed).
 func buildRichCard(status core.CardStatus, _ string, steps []core.ToolStep, markdown string, streaming bool, statusFooter string, options ...richCardOptions) string {
-	// Keep original lane counts across each byte-budget retry. Copy options
-	// before setting totals so no shared caller state is mutated.
+	// Preserve original counts even when the budget removes activity rows.
 	if len(options) == 0 {
 		options = []richCardOptions{{}}
 	} else {
@@ -9773,76 +9815,126 @@ func buildRichCard(status core.CardStatus, _ string, steps []core.ToolStep, mark
 	reasoning, tools := splitRichStepsByLane(steps)
 	totals := [2]int{len(reasoning), len(tools)}
 	options[0].panelTotals = &totals
+	// A preview is only a window onto the response. The terminal path
+	// splits and sends every part of the complete answer.
+	if streaming {
+		markdown = richCardMarkdownParts(markdown)[0]
+	}
+	hasTools := len(tools) > 0 && !options[0].countsOnly
 	b, err := buildRichCardJSONBytes(status, steps, markdown, streaming, statusFooter, options...)
 	if err != nil {
 		slog.Debug("feishu: build rich card marshal failed, fallback to basic card", "error", err)
 		return richCardFallback(markdown, status, options...)
 	}
-	if len(b) <= maxRichCardJSONBytes {
+	usage, measured := measureRichCard(b, hasTools)
+	if measured && usage.fits() {
 		return string(b)
 	}
 
-	// First shorten text within the configured window, without losing rows.
-	// Only if that fails shrink the windows, preserving the newest failure.
-	// Error output gets a larger budget than ordinary details.
+	// Shorten text only if bytes are the problem. If only the component
+	// budget is exhausted, retain the original text of the selected rows.
 	var display core.RichToolDisplayConfig
 	if options[0].richDisplay != nil {
 		display = *options[0].richDisplay
 	}
-	toolLimit, thinkingLimit := richDisplayLimit(display.ToolMaxSteps), richDisplayLimit(display.ThinkingMaxSteps)
-	for _, limit := range []struct{ tools, thinking, text, errorText int }{
-		{toolLimit, thinkingLimit, 180, 450},
-		{toolLimit, thinkingLimit, 80, 240},
-		{min(toolLimit, 10), min(thinkingLimit, 10), 80, 240},
-		{min(toolLimit, 6), min(thinkingLimit, 6), 80, 240},
-		{min(toolLimit, 3), min(thinkingLimit, 3), 80, 240},
-		{1, 1, 40, 80},
-	} {
-		compactSteps := compactRichPanelSteps(steps, limit.tools, limit.thinking, limit.text, limit.errorText)
-		compact, err := buildRichCardJSONBytes(status, compactSteps, markdown, streaming, statusFooter, options...)
-		if err == nil && len(compact) <= maxRichCardJSONBytes {
-			slog.Debug("feishu: rich card exceeded size limit, compacted panels",
-				"original_size", len(b), "compacted_size", len(compact), "steps", len(steps), "compacted_steps", len(compactSteps))
-			return string(compact)
+	toolLimit := min(len(tools), richDisplayLimit(display.ToolMaxSteps))
+	thinkingLimit := min(len(reasoning), richDisplayLimit(display.ThinkingMaxSteps))
+	try := func(t, r, detail, failure int) (string, bool) {
+		compactSteps := compactRichPanelSteps(steps, t, r, detail, failure)
+		raw, err := buildRichCardJSONBytes(status, compactSteps, markdown, streaming, statusFooter, options...)
+		return string(raw), err == nil && richCardFits(raw, hasTools)
+	}
+	detail, failure := -1, -1 // keep original text
+	if !measured || !usage.bytesFit() {
+		if raw, ok := try(toolLimit, thinkingLimit, 180, 450); ok {
+			return raw
+		}
+		detail, failure = 80, 240
+		if raw, ok := try(toolLimit, thinkingLimit, detail, failure); ok {
+			return raw
 		}
 	}
-
-	slog.Debug("feishu: rich card exceeds size limit, fallback to compact markdown card", "size", len(b))
-	return richCardActivityFallback(markdown, status, steps, options...)
+	// The selected windows are nested (including the pinned failure).
+	// Binary search bounds rendering work on busy streaming turns.
+	findWindow := func(limit int, fits func(int) bool) int {
+		lo, hi := 0, limit
+		for lo < hi {
+			mid := lo + (hi-lo+1)/2
+			if fits(mid) {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		return lo
+	}
+	t := findWindow(toolLimit, func(n int) bool {
+		_, ok := try(n, 0, detail, failure)
+		return ok
+	})
+	if t > 0 {
+		r := findWindow(thinkingLimit, func(n int) bool {
+			_, ok := try(t, n, detail, failure)
+			return ok
+		})
+		if raw, ok := try(t, r, detail, failure); ok {
+			return raw
+		}
+	}
+	if toolLimit > 0 {
+		if raw, ok := try(1, 0, 40, 80); ok {
+			return raw
+		}
+	}
+	r := findWindow(thinkingLimit, func(n int) bool {
+		_, ok := try(0, n, detail, failure)
+		return ok
+	})
+	if r > 0 {
+		if raw, ok := try(0, r, detail, failure); ok {
+			return raw
+		}
+	}
+	slog.Debug("feishu: rich card activity exceeds budget, using count summary", "size", len(b))
+	return richCardActivityFallback(markdown, status, steps, statusFooter, streaming, options...)
 }
 
-// Preserve the answer and its summary/header, adding bounded activity text
-// only if it still fits. A body that itself exceeds the activity budget is
-// left to the existing body fallback; never truncate the answer here.
-func richCardActivityFallback(markdown string, status core.CardStatus, steps []core.ToolStep, options ...richCardOptions) string {
-	base := richCardFallback(markdown, status, options...)
+// Preserve the answer, header and footer. If even the minimal activity
+// summary cannot fit, omit it rather than sacrificing the response.
+func richCardActivityFallback(markdown string, status core.CardStatus, steps []core.ToolStep, statusFooter string, streaming bool, options ...richCardOptions) string {
+	baseOptions := append([]richCardOptions(nil), options...)
+	if len(baseOptions) == 0 {
+		baseOptions = []richCardOptions{{}}
+	}
+	baseOptions[0].panelTotals = nil
+	base, err := buildRichCardJSONBytes(status, nil, markdown, streaming, statusFooter, baseOptions...)
+	if err != nil {
+		return richCardFallback(markdown, status, options...)
+	}
 	if len(steps) == 0 || (len(options) > 0 && options[0].countsOnly) {
-		return base
+		return string(base)
 	}
 	for _, limit := range []int{3, 1, 0} {
 		activity := compactRichFallbackMarkdown(steps, limit, options...)
 		if activity == "" {
 			continue
 		}
-		var payload map[string]any
-		if json.Unmarshal([]byte(base), &payload) != nil {
-			return base
-		}
-		body, ok := payload["body"].(map[string]any)
+		payload, elements, ok := decodeRichCard(base)
 		if !ok {
-			return base
+			break
 		}
-		elements, ok := body["elements"].([]any)
-		if !ok {
-			return base
+		summary := richPlaceholderElement(activity)
+		encoded, err := json.Marshal(summary)
+		if err != nil || !(richCardCost{len(encoded), countRichCardElements(summary)}).fits(richToolBudgetPercent) {
+			continue
 		}
-		body["elements"] = append([]any{richPlaceholderElement(activity)}, elements...)
+		payload["body"].(map[string]any)["elements"] = append([]any{summary}, elements...)
 		candidate, err := json.Marshal(payload)
-		if err == nil && len(candidate) <= maxRichCardJSONBytes {
+		if err == nil && richCardFits(candidate, false) {
 			return string(candidate)
 		}
 	}
-	return base
+	return string(base)
 }
 
 func richCardFallback(markdown string, status core.CardStatus, options ...richCardOptions) string {
@@ -9894,12 +9986,12 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 		}
 		activityStreaming := streaming && status != core.CardStatusDone && status != core.CardStatusStopped && status != core.CardStatusError
 		thinkingText := richToolText(system, core.MsgRichToolThinking)
-		if len(reasoningSteps) > 0 {
+		if reasoningTotal > 0 {
 			panelMaps = append(panelMaps, buildRichPanel(
 				fmt.Sprintf(richToolText(system, core.MsgCardReasoningSteps), reasoningTotal),
 				richPanelDisplayElements(reasoningSteps, reasoningTotal, display.ThinkingMaxSteps, thinkingText, false, metadata.TurnStartedAt, system, toolLang, streaming)))
 		}
-		if len(toolSteps) > 0 {
+		if toolTotal > 0 {
 			// Total calls and actual collected lane rows are distinct (e.g. coalesced
 			// checklists); hidden count describes omitted lane rows, not missing events.
 			titleTotal := max(toolTotal, metadata.ToolCalls)
@@ -10087,6 +10179,9 @@ func compactRichPanelSteps(steps []core.ToolStep, toolLimit, thinkingLimit, text
 }
 
 func compactRichStepText(step core.ToolStep, textLimit, errorLimit int) core.ToolStep {
+	if textLimit < 0 && errorLimit < 0 {
+		return step
+	}
 	step.Summary = compactRichText(step.Summary, textLimit)
 	if richToolOutcome(step, false) == "failed" {
 		step.Result = compactRichText(step.Result, errorLimit)
@@ -10260,7 +10355,11 @@ func (p *Platform) BuildRichCardWithTemplateData(status core.CardStatus, title s
 // budget is owned by the platform: a part never carries more than
 // feishuCardTableLimit Markdown tables.
 func (p *Platform) SplitMarkdownByTables(md string) []string {
-	return splitMarkdownByTables(md, feishuCardTableLimit)
+	var parts []string
+	for _, part := range splitMarkdownByTables(md, feishuCardTableLimit) {
+		parts = append(parts, richCardMarkdownParts(part)...)
+	}
+	return parts
 }
 
 // SetPreviewStatus updates the card header to reflect the agent's current state.

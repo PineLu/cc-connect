@@ -192,6 +192,13 @@ type MarkdownTableSplitter interface {
 	SplitMarkdownByTables(md string) []string
 }
 
+// CardCapacityFallbackSender delivers a card whose full and reduced update
+// attempts were explicitly rejected for capacity. The platform must not
+// resend the original oversized payload.
+type CardCapacityFallbackSender interface {
+	SendCardCapacityFallback(ctx context.Context, replyCtx any, card string) error
+}
+
 // RichCardTextStreamer is an optional interface for platforms that support
 // per-element streaming text updates on rich cards (e.g. Lark/Feishu's
 // cardkit-v1 streaming text update API). When implemented, the engine routes
