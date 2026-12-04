@@ -1248,6 +1248,7 @@ func (cs *claudeSession) handleUser(raw map[string]any) {
 		}
 		if contentType == "tool_result" {
 			isError, hasOutcome := item["is_error"].(bool)
+			_, hasErrorField := item["is_error"]
 			var result string
 			switch c := item["content"].(type) {
 			case string:
@@ -1275,9 +1276,11 @@ func (cs *claudeSession) handleUser(raw map[string]any) {
 				Type: core.EventToolResult, ToolCallID: callID, SessionID: sessionID, ToolFinished: true,
 				ToolResult: truncateToolResult(strings.TrimSpace(result), cs.toolResultMaxLen),
 			}
-			// Preserve the existing compatibility mapping, but never invent an outcome
-			// if this adapter did not receive is_error.
-			if hasOutcome {
+			// Claude tool_result defines is_error as optional (default false).
+			// An omitted flag on an identified result indicates success, while
+			// a malformed flag or unidentified result remains unknown unless
+			// an explicit boolean outcome is present.
+			if hasOutcome || (!hasErrorField && callID != "") {
 				success, code := !isError, 0
 				if isError {
 					code = 1

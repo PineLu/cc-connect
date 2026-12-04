@@ -1822,7 +1822,7 @@ func TestClaudeRichToolCallIdentity(t *testing.T) {
 	}}})
 	cs.handleUser(map[string]any{"session_id": "s", "message": map[string]any{"content": []any{
 		map[string]any{"type": "tool_result", "tool_use_id": "tool-b", "is_error": false, "content": "ok"},
-		map[string]any{"type": "tool_result", "tool_use_id": "tool-a", "content": "unknown"},
+		map[string]any{"type": "tool_result", "tool_use_id": "tool-a", "content": "normal result without is_error"},
 	}}})
 	for i, want := range []string{"tool-a", "tool-b", "tool-b", "tool-a"} {
 		select {
@@ -1833,11 +1833,63 @@ func TestClaudeRichToolCallIdentity(t *testing.T) {
 			if i == 2 && (!ev.ToolFinished || ev.ToolSuccess == nil || !*ev.ToolSuccess) {
 				t.Fatalf("success not preserved: %+v", ev)
 			}
-			if i == 3 && (!ev.ToolFinished || ev.ToolSuccess != nil || ev.ToolExitCode != nil) {
-				t.Fatalf("invented success: %+v", ev)
+			if i == 3 && (!ev.ToolFinished || ev.ToolSuccess == nil || !*ev.ToolSuccess || ev.ToolExitCode == nil || *ev.ToolExitCode != 0) {
+				t.Fatalf("omitted is_error should default to success: %+v", ev)
 			}
 		case <-time.After(time.Second):
 			t.Fatal("missing tool event")
 		}
 	}
 }
+
+func TestClaudeToolResultOptionalErrorFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fields map[string]any
+		want   *bool
+	}{
+		{"read result", map[string]any{"tool_use_id": "read-id", "content": "file contents"}, boolPointerForToolResultTest(true)},
+		{"skill result", map[string]any{"tool_use_id": "skill-id", "content": "skill loaded"}, boolPointerForToolResultTest(true)},
+		{"empty result", map[string]any{"tool_use_id": "empty-id", "content": ""}, boolPointerForToolResultTest(true)},
+		{"explicit success", map[string]any{"tool_use_id": "success-id", "is_error": false, "content": "ok"}, boolPointerForToolResultTest(true)},
+		{"explicit failure", map[string]any{"tool_use_id": "failure-id", "is_error": true, "content": "error"}, boolPointerForToolResultTest(false)},
+		{"malformed error flag", map[string]any{"tool_use_id": "bad-id", "is_error": "false", "content": "untrusted"}, nil},
+		{"null error flag", map[string]any{"tool_use_id": "null-id", "is_error": nil, "content": "untrusted"}, nil},
+		{"unidentified result", map[string]any{"content": "unidentified"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cs := &claudeSession{events: make(chan core.Event, 2), ctx: ctx}
+			cs.alive.Store(true)
+			tc.fields["type"] = "tool_result"
+			cs.handleUser(map[string]any{"session_id": "session", "message": map[string]any{"content": []any{tc.fields}}})
+			select {
+			case ev := <-cs.events:
+				if ev.Type != core.EventToolResult || !ev.ToolFinished {
+					t.Fatalf("missing terminal result: %+v", ev)
+				}
+				if tc.want == nil {
+					if ev.ToolSuccess != nil || ev.ToolExitCode != nil {
+						t.Fatalf("invented outcome: %+v", ev)
+					}
+				} else {
+					if ev.ToolSuccess == nil || *ev.ToolSuccess != *tc.want {
+						t.Fatalf("incorrect outcome: %+v", ev)
+					}
+					code := 0
+					if !*tc.want {
+						code = 1
+					}
+					if ev.ToolExitCode == nil || *ev.ToolExitCode != code {
+						t.Fatalf("incorrect compatibility code: %+v", ev)
+					}
+				}
+			case <-time.After(time.Second):
+				t.Fatal("missing tool result")
+			}
+		})
+	}
+}
+
+func boolPointerForToolResultTest(v bool) *bool { return &v }
