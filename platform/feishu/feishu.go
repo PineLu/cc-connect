@@ -10183,7 +10183,7 @@ func (p *Platform) SplitMarkdownByTables(md string) []string {
 	return splitMarkdownByTables(md, feishuCardTableLimit)
 }
 
-// SetPreviewStatus updates the card header color to reflect the agent's current state.
+// SetPreviewStatus updates the card header to reflect the agent's current state.
 func (p *Platform) SetPreviewStatus(previewHandle any, status core.CardStatus) {
 	h, ok := previewHandle.(*feishuPreviewHandle)
 	if !ok {
@@ -10227,10 +10227,10 @@ func (p *Platform) SetPreviewStatus(previewHandle any, status core.CardStatus) {
 		default:
 			header["template"] = "blue"
 		}
-		fallback, _ := title["content"].(string)
+		oldTitle, _ := title["content"].(string)
 		cfg := p.cardTemplates.Load()
-		data := cardTemplateStatus(newCardTemplateData(metadata, "", p.botName()), status, fallback)
-		title["content"] = renderCardHeaderWithConfig(cfg, data, fallback)
+		data := cardTemplateStatus(newCardTemplateData(metadata, "", p.botName()), status, oldTitle)
+		title["content"] = renderCardHeaderWithConfig(cfg, data, data.StatusText)
 		decorateReplyHeader(header, cfg, data, p.botAvatarKey())
 		b, err := json.Marshal(card)
 		if err != nil {

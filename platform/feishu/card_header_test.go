@@ -222,6 +222,57 @@ func TestCardHeaderAvatarGreenStatusPatch(t *testing.T) {
 	}
 }
 
+func TestCardHeaderDecorationUsesCurrentStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options core.CardHeaderOptions
+		key     string
+		tag     string
+	}{
+		{"tag only", core.CardHeaderOptions{TagTemplate: "{{.Elapsed}}"}, "", "用时 1 秒"},
+		{"avatar only", core.CardHeaderOptions{Style: "avatar"}, "img_avatar", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, stub := newCardkitStubPlatform(t)
+			p.SetCardTemplatesWithHeaderOptions("", "", 32, tc.options)
+			if tc.key != "" {
+				installTestAvatar(p, tc.key)
+			}
+			ctx := context.Background()
+			data := core.CardTemplateData{Lang: core.LangChinese, Elapsed: "用时 1 秒"}
+			rc := p.WithCardTemplateData(replyContext{chatID: "oc_test"}, data)
+			raw := p.BuildRichCardWithTemplateData(core.CardStatusWorking, "", nil, "live body", true, "", true, data)
+			h, err := p.SendPreviewStart(ctx, rc, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = stub.take()
+			for _, update := range []struct {
+				status       core.CardStatus
+				title, color string
+			}{
+				{core.CardStatusWaitingPermission, "等待授权", "yellow"},
+				{core.CardStatusWorking, "处理中", "blue"},
+				{core.CardStatusDone, "已完成", "green"},
+				{core.CardStatusStopped, "已停止", "grey"},
+				{core.CardStatusError, "失败", "red"},
+			} {
+				p.SetPreviewStatus(h, update.status)
+				got := renderedCardFromCalls(t, stub.take())
+				if title, color := templateHeader(t, got); title != update.title || color != update.color {
+					t.Fatalf("status %s: got %q/%s, want %q/%s", update.status, title, color, update.title, update.color)
+				}
+				if key, tag, _ := headerDecoration(t, got); key != tc.key || tag != tc.tag {
+					t.Fatalf("status %s: avatar=%q tag=%q", update.status, key, tag)
+				}
+				if !strings.Contains(got, "live body") {
+					t.Fatal("status update lost the card body")
+				}
+			}
+		})
+	}
+}
+
 func TestCardHeaderCompactElapsedOnly(t *testing.T) {
 	p := &Platform{}
 	p.SetCardTemplatesWithHeaderOptions("{{.Summary}}", "{{.StatusText}}", 32, core.CardHeaderOptions{Style: "avatar", TagTemplate: `{{if .Elapsed}}{{if and (ge (len .Elapsed) 4) (eq (slice .Elapsed 0 4) "⏱ ")}}{{slice .Elapsed 4}}{{else}}{{.Elapsed}}{{end}}{{end}}`})
