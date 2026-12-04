@@ -149,6 +149,7 @@ type CardTemplateData struct {
 	ToolCallsText, ThinkingEventsText  string
 	ToolCalls, ThinkingEvents          int
 	Lang                               Language
+	TurnStartedAt                      time.Time
 }
 
 type CardTemplateSupport interface {

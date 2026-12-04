@@ -1134,7 +1134,8 @@ func (e *Engine) cardTemplateData(agent Agent, session AgentSession, workspaceDi
 	data := CardTemplateData{
 		Model: footer.Model, Effort: footer.Effort, Ctx: footer.Ctx, Elapsed: footer.Elapsed,
 		ToolCalls: tools, ThinkingEvents: thinking, ToolCallsText: footer.ToolCallsText, ThinkingEventsText: footer.ThinkingEventsText,
-		Lang: e.i18n.CurrentLang(),
+		Lang:          e.i18n.CurrentLang(),
+		TurnStartedAt: turnStart,
 	}
 	if agent != nil {
 		data.Agent = normalizeProgressAgentLabel(agent.Name())

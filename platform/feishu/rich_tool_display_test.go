@@ -23,22 +23,22 @@ func TestRichToolDisplayCompactLanguageAndState(t *testing.T) {
 		{Kind: core.ToolStepKindTool, Name: "Bash", Summary: "go test ./...", Success: &no, Done: true, Result: "FAIL: test", StartedAt: started, FinishedAt: started.Add(2300 * time.Millisecond)},
 		{Kind: core.ToolStepKindTool, Name: "Edit", Summary: "another.go", StartedAt: started},
 	}
-	raw := p.BuildRichCardWithTemplateData(core.CardStatusDone, "", steps, "answer", false, "", false, core.CardTemplateData{Lang: core.LangChinese, ToolCalls: 4})
+	raw := p.BuildRichCardWithTemplateData(core.CardStatusDone, "", steps, "answer", false, "", false, core.CardTemplateData{Lang: core.LangChinese, ToolCalls: 4, TurnStartedAt: started.Add(-12 * time.Second)})
 	panels := collectCardPanels(t, raw)
 	if len(panels) != 2 || cardPanelTitle(panels[0]) != "思考过程 · 2次" || cardPanelTitle(panels[1]) != "执行过程 · 4 步" {
 		t.Fatalf("incorrect panels: %s", raw)
 	}
-	for _, want := range []string{"Read", "Run tests", "Edit", "21:50:01", "200ms", "2.3s", "✓", "✕", "FAIL: test", "已隐藏 1 步", "latest thought", "column_set"} {
+	for _, want := range []string{"Read", "Run tests", "Edit", "+12s · 200ms", "+12s · 2.3s", "✓", "✕", "FAIL: test", "已隐藏 1 步", "latest thought", "column_set"} {
 		if !strings.Contains(raw, want) {
 			t.Fatalf("missing %q: %s", want, raw)
 		}
 	}
-	for _, bad := range []string{"old command", "old thought", "SUCCESS_OUTPUT_HIDE", "status: ok"} {
+	for _, bad := range []string{"old command", "old thought", "SUCCESS_OUTPUT_HIDE", "status: ok", "21:50:01", "? 未知"} {
 		if strings.Contains(raw, bad) {
 			t.Fatalf("unexpected %q: %s", bad, raw)
 		}
 	}
-	if !panelContains(t, panels[1], `"content":"? 未知"`) {
+	if !panelContains(t, panels[1], `"content":"?"`) {
 		t.Fatalf("uncompleted tool must remain unknown after final: %s", raw)
 	}
 	p.SetRichToolDisplay(core.RichToolDisplayConfig{Language: "zh", Style: "legacy", ToolMaxSteps: 10, ThinkingMaxSteps: 10})
@@ -194,8 +194,8 @@ func TestRichToolStoppedUnknownWithProvisionalSuccess(t *testing.T) {
 	at := time.Date(2026, 12, 4, 21, 50, 1, 0, time.Local)
 	step := core.ToolStep{Kind: core.ToolStepKindTool, Name: "Bash", Status: "in_progress", Success: &yes, ExitCode: &zero, StartedAt: at}
 	for _, stream := range []bool{false, true} {
-		raw := p.BuildRichCardWithTemplateData(core.CardStatusStopped, "", []core.ToolStep{step}, "answer", stream, "", false, core.CardTemplateData{Lang: core.LangChinese, ToolCalls: 1})
-		if !strings.Contains(raw, "? 未知") || strings.Contains(raw, "✓") || strings.Contains(raw, "✕") || strings.Contains(raw, "ms") || strings.Contains(raw, "21:50:01 ·") {
+		raw := p.BuildRichCardWithTemplateData(core.CardStatusStopped, "", []core.ToolStep{step}, "answer", stream, "", false, core.CardTemplateData{Lang: core.LangChinese, ToolCalls: 1, TurnStartedAt: at.Add(-65 * time.Second)})
+		if !strings.Contains(raw, `"content":"?"`) || !strings.Contains(raw, `"content":"+1m05s"`) || strings.Contains(raw, "✓") || strings.Contains(raw, "✕") || strings.Contains(raw, "ms") || strings.Contains(raw, "+1m05s ·") {
 			t.Fatalf("false terminal outcome or duration: %s", raw)
 		}
 	}
@@ -221,5 +221,18 @@ func TestRichToolFallbackPreservesFailureAndAnswer(t *testing.T) {
 	raw = richCardActivityFallback(huge, core.CardStatusDone, steps, opt)
 	if !strings.Contains(raw, huge) || strings.Contains(raw, "ERROR-KEEP") {
 		t.Fatal("fallback must preserve oversized body without adding activity")
+	}
+}
+
+func TestRichToolDisplayMissingTurnStartKeepsDuration(t *testing.T) {
+	p := &Platform{}
+	p.SetRichToolDisplay(core.RichToolDisplayConfig{Style: "compact"})
+	started := time.Date(2026, 12, 4, 22, 25, 15, 0, time.UTC)
+	step := core.ToolStep{Kind: core.ToolStepKindTool, Name: "Read", StartedAt: started, FinishedAt: started.Add(313 * time.Millisecond), Status: "completed", Done: true}
+	for _, turnStartedAt := range []time.Time{{}, started.Add(time.Second)} {
+		raw := p.BuildRichCardWithTemplateData(core.CardStatusDone, "", []core.ToolStep{step}, "answer", false, "", false, core.CardTemplateData{TurnStartedAt: turnStartedAt})
+		if !strings.Contains(raw, `"content":"313ms"`) || strings.Contains(raw, "22:25:15") || strings.Contains(raw, "+0s") || strings.Contains(raw, " · 313ms") {
+			t.Fatalf("missing or invalid turn start should only show duration: %s", raw)
+		}
 	}
 }

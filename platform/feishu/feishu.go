@@ -9897,7 +9897,7 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 		if len(reasoningSteps) > 0 {
 			panelMaps = append(panelMaps, buildRichPanel(
 				fmt.Sprintf(richToolText(system, core.MsgCardReasoningSteps), reasoningTotal),
-				richPanelDisplayElements(reasoningSteps, reasoningTotal, display.ThinkingMaxSteps, thinkingText, false, system, toolLang, streaming)))
+				richPanelDisplayElements(reasoningSteps, reasoningTotal, display.ThinkingMaxSteps, thinkingText, false, metadata.TurnStartedAt, system, toolLang, streaming)))
 		}
 		if len(toolSteps) > 0 {
 			// Total calls and actual collected lane rows are distinct (e.g. coalesced
@@ -9905,10 +9905,10 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 			titleTotal := max(toolTotal, metadata.ToolCalls)
 			panelMaps = append(panelMaps, buildRichPanel(
 				fmt.Sprintf(richToolText(system, core.MsgCardExecutionSteps), titleTotal),
-				richPanelDisplayElements(toolSteps, toolTotal, display.ToolMaxSteps, richToolText(system, core.MsgRichToolNoSteps), display.Style == "compact", system, toolLang, activityStreaming)))
+				richPanelDisplayElements(toolSteps, toolTotal, display.ToolMaxSteps, richToolText(system, core.MsgRichToolNoSteps), display.Style == "compact", metadata.TurnStartedAt, system, toolLang, activityStreaming)))
 		}
 		if len(panelMaps) == 0 && streaming && status == core.CardStatusThinking && strings.TrimSpace(markdown) == "" {
-			panelMaps = append(panelMaps, buildRichPanel(richToolText(system, core.MsgCardReasoning), richPanelDisplayElements(nil, 0, display.ThinkingMaxSteps, thinkingText, false, system, toolLang, streaming)))
+			panelMaps = append(panelMaps, buildRichPanel(richToolText(system, core.MsgCardReasoning), richPanelDisplayElements(nil, 0, display.ThinkingMaxSteps, thinkingText, false, metadata.TurnStartedAt, system, toolLang, streaming)))
 		}
 	}
 

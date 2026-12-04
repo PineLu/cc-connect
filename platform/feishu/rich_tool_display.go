@@ -135,11 +135,11 @@ func richToolElapsed(d time.Duration) string {
 	return fmt.Sprintf("%dm%02ds", int(d/time.Minute), int(d/time.Second)%60)
 }
 
-func compactRichToolElements(step core.ToolStep, system, tool core.Localizer, streaming bool) []map[string]any {
+func compactRichToolElements(step core.ToolStep, turnStartedAt time.Time, system, tool core.Localizer, streaming bool) []map[string]any {
 	d := richToolDisplayForStep(step, system)
 	title := localizedRichToolTitle(d.Title, tool)
 	outcome := richToolOutcome(step, streaming)
-	symbol, color := "? "+richToolText(system, core.MsgRichToolUnknown), "grey"
+	symbol, color := "?", "grey"
 	switch outcome {
 	case "completed":
 		symbol, color = "✓", "green"
@@ -149,8 +149,13 @@ func compactRichToolElements(step core.ToolStep, system, tool core.Localizer, st
 		symbol, color = "…", "grey"
 	}
 	meta := []string{}
-	if !step.StartedAt.IsZero() {
-		meta = append(meta, step.StartedAt.Local().Format("15:04:05"))
+	if !turnStartedAt.IsZero() && !step.StartedAt.IsZero() && !step.StartedAt.Before(turnStartedAt) {
+		seconds := int64(step.StartedAt.Sub(turnStartedAt) / time.Second)
+		if seconds < 60 {
+			meta = append(meta, fmt.Sprintf("+%ds", seconds))
+		} else {
+			meta = append(meta, fmt.Sprintf("+%dm%02ds", seconds/60, seconds%60))
+		}
 	}
 	if !step.StartedAt.IsZero() && !step.FinishedAt.IsZero() && !step.FinishedAt.Before(step.StartedAt) {
 		meta = append(meta, richToolElapsed(step.FinishedAt.Sub(step.StartedAt)))
@@ -242,7 +247,7 @@ func selectRichPanelSteps(steps []core.ToolStep, limit int) []core.ToolStep {
 	return append(selected, steps[start+1:]...)
 }
 
-func richPanelDisplayElements(steps []core.ToolStep, total, limit int, emptyText string, compact bool, system, tool core.Localizer, streaming bool) []map[string]any {
+func richPanelDisplayElements(steps []core.ToolStep, total, limit int, emptyText string, compact bool, turnStartedAt time.Time, system, tool core.Localizer, streaming bool) []map[string]any {
 	if len(steps) == 0 {
 		return []map[string]any{richPlaceholderElement(emptyText)}
 	}
@@ -255,7 +260,7 @@ func richPanelDisplayElements(steps []core.ToolStep, total, limit int, emptyText
 		if step.Kind == core.ToolStepKindThinking {
 			elements = append(elements, richStepElement(step))
 		} else if compact {
-			elements = append(elements, compactRichToolElements(step, system, tool, streaming)...)
+			elements = append(elements, compactRichToolElements(step, turnStartedAt, system, tool, streaming)...)
 		} else {
 			elements = append(elements, legacyRichToolElement(step, system, tool, streaming))
 		}
