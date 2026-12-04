@@ -320,3 +320,94 @@ func TestStopRichCountsOnlyCloseAndSendRaces(t *testing.T) {
 		})
 	}
 }
+
+// Snapshot the actual stop-finalization rows, not just the header.
+type stoppedToolSnapshotPlatform struct {
+	*stoppedCountsPlatform
+	final chan []ToolStep
+}
+
+func (p *stoppedToolSnapshotPlatform) BuildRichCard(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, footer string) string {
+	if status == CardStatusStopped && !streaming {
+		p.final <- append([]ToolStep(nil), steps...)
+	}
+	return p.stoppedCountsPlatform.BuildRichCard(status, title, steps, markdown, streaming, footer)
+}
+
+func TestStopRichFullParallelToolOutOfOrder(t *testing.T) {
+	for _, flavor := range []string{"claude", "hermes-acp"} {
+		t.Run(flavor, func(t *testing.T) {
+			p := &stoppedToolSnapshotPlatform{stoppedCountsPlatform: &stoppedCountsPlatform{&stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}}, final: make(chan []ToolStep, 4)}
+			e := NewEngine("stop-test", &stubAgent{}, []Platform{p}, "", LangChinese)
+			e.SetDisplayConfig(DisplayCfg{CardMode: "rich", RichActivityMode: "full", ToolMessages: true, ToolMaxLen: 100})
+			key := "feishu:parallel-stop-" + flavor
+			session := e.sessions.GetOrCreateActive(key)
+			as := newControllableSession("parallel-stop")
+			state := &interactiveState{agentSession: as, platform: p, replyCtx: "ctx"}
+			e.interactiveStates[key] = state
+			finished := make(chan struct{})
+			go func() {
+				e.processInteractiveEvents(state, session, e.sessions, key, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+				close(finished)
+			}()
+			no, yes := false, true
+			zero := 0
+			a := Event{Type: EventToolUse, ToolName: "Bash", ToolCallID: "a", SessionID: "s", ToolInput: "slow-a"}
+			b := Event{Type: EventToolUse, ToolName: "Bash", ToolCallID: "b", SessionID: "s", ToolInput: "fast-b"}
+			fail := Event{Type: EventToolResult, ToolCallID: "b", SessionID: "s", ToolResult: "FAIL-B"}
+			if flavor == "claude" {
+				fail.ToolFinished = true
+				fail.ToolSuccess = &no
+			} else {
+				a.ToolStatus = "pending"
+				b.ToolStatus = "in_progress"
+				fail.ToolStatus = "failed"
+			}
+			// Second call fails before first finishes; a late nonterminal update
+			// carrying provisional success must not mark the first call successful.
+			running := Event{Type: EventToolResult, ToolName: "Bash", ToolCallID: "a", SessionID: "s", ToolStatus: "in_progress", ToolSuccess: &yes, ToolExitCode: &zero, ToolResult: "STILL-RUNNING-A"}
+			for _, ev := range []Event{a, b, fail, running} {
+				as.events <- ev
+			}
+			deadline := time.After(3 * time.Second)
+			for {
+				_, _, updates, _ := p.snapshot()
+				if strings.Contains(strings.Join(updates, "\n"), "STILL-RUNNING-A") {
+					break
+				}
+				select {
+				case <-deadline:
+					t.Fatal("parallel events not rendered")
+				default:
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
+			e.cmdStop(p, &Message{SessionKey: key, ReplyCtx: "ctx"})
+			select {
+			case <-finished:
+			case <-time.After(3 * time.Second):
+				t.Fatal("stop did not finish")
+			}
+			select {
+			case rows := <-p.final:
+				if len(rows) != 2 || rows[0].ToolCallID != "a" || rows[1].ToolCallID != "b" {
+					t.Fatalf("wrong rows: %+v", rows)
+				}
+				if rows[0].Done || rows[0].Success != nil || rows[0].ExitCode != nil || !rows[0].FinishedAt.IsZero() {
+					t.Fatalf("stopped tool has invented outcome: %+v", rows[0])
+				}
+				if !rows[1].Done || rows[1].Result != "FAIL-B" || rows[1].FinishedAt.IsZero() {
+					t.Fatalf("failure lost: %+v", rows[1])
+				}
+				if flavor == "claude" && (rows[1].Success == nil || *rows[1].Success) {
+					t.Fatal("Claude failure lost")
+				}
+				if flavor == "hermes-acp" && rows[1].Status != "failed" {
+					t.Fatal("ACP failure lost")
+				}
+			default:
+				t.Fatal("missing stop snapshot")
+			}
+		})
+	}
+}

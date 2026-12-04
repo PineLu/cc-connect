@@ -570,6 +570,7 @@ func main() {
 		{
 			mode, tm, tool, tmlen, toollen, _, _, hideAgentFooter := config.EffectiveDisplay(cfg, &proj)
 			historyMaxLen := config.EffectiveHistoryMaxLen(cfg, &proj)
+			toolLanguage, toolStyle, toolSteps, thinkingSteps, resultLen := config.EffectiveRichToolDisplay(cfg, &proj)
 			engine.SetDisplayConfig(core.DisplayCfg{
 				Mode:             mode,
 				CardMode:         config.EffectiveCardMode(cfg, &proj),
@@ -577,6 +578,8 @@ func main() {
 				ThinkingMessages: tm,
 				ThinkingMaxLen:   tmlen,
 				ToolMaxLen:       toollen,
+				ToolResultMaxLen: resultLen,
+				RichToolDisplay:  core.RichToolDisplayConfig{Language: toolLanguage, Style: toolStyle, ToolMaxSteps: toolSteps, ThinkingMaxSteps: thinkingSteps},
 				ToolMessages:     tool,
 				HistoryMaxLen:    &historyMaxLen,
 				HideAgentFooter:  hideAgentFooter,
@@ -1271,6 +1274,33 @@ func main() {
 				iv := int(v)
 				u.ToolMaxLen = &iv
 			}
+			if v, ok := updates["tool_display_language"].(string); ok {
+				u.ToolDisplayLanguage = &v
+			}
+			if v, ok := updates["tool_display_style"].(string); ok {
+				u.ToolDisplayStyle = &v
+			}
+			if v, ok := updates["tool_max_steps"].(float64); ok {
+				iv := int(v)
+				if float64(iv) != v {
+					return fmt.Errorf("tool_max_steps must be an integer")
+				}
+				u.ToolMaxSteps = &iv
+			}
+			if v, ok := updates["thinking_max_steps"].(float64); ok {
+				iv := int(v)
+				if float64(iv) != v {
+					return fmt.Errorf("thinking_max_steps must be an integer")
+				}
+				u.ThinkingMaxSteps = &iv
+			}
+			if v, ok := updates["tool_result_max_len"].(float64); ok {
+				iv := int(v)
+				if float64(iv) != v {
+					return fmt.Errorf("tool_result_max_len must be an integer")
+				}
+				u.ToolResultMaxLen = &iv
+			}
 			if v, ok := updates["stream_preview_enabled"].(bool); ok {
 				u.StreamPreviewOn = &v
 			}
@@ -1879,6 +1909,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	// Reload display config (includes legacy quiet → display mapping)
 	mode, tm, tool, tmlen, toollen, showCtx, showFooter, hideAgentFooter := config.EffectiveDisplay(cfg, proj)
 	historyMaxLen := config.EffectiveHistoryMaxLen(cfg, proj)
+	toolLanguage, toolStyle, toolSteps, thinkingSteps, resultLen := config.EffectiveRichToolDisplay(cfg, proj)
 	engine.SetDisplayConfig(core.DisplayCfg{
 		Mode:             mode,
 		CardMode:         config.EffectiveCardMode(cfg, proj),
@@ -1886,6 +1917,8 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		ThinkingMessages: tm,
 		ThinkingMaxLen:   tmlen,
 		ToolMaxLen:       toollen,
+		ToolResultMaxLen: resultLen,
+		RichToolDisplay:  core.RichToolDisplayConfig{Language: toolLanguage, Style: toolStyle, ToolMaxSteps: toolSteps, ThinkingMaxSteps: thinkingSteps},
 		ToolMessages:     tool,
 		HistoryMaxLen:    &historyMaxLen,
 		HideAgentFooter:  hideAgentFooter,

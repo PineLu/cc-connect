@@ -1182,7 +1182,12 @@ func (cs *claudeSession) handleAssistant(raw map[string]any) {
 				continue
 			}
 			inputSummary := summarizeInput(toolName, item["input"])
-			evt := core.Event{Type: core.EventToolUse, ToolName: toolName, ToolInput: inputSummary}
+			callID, _ := item["id"].(string)
+			sessionID, _ := raw["session_id"].(string)
+			if sessionID == "" {
+				sessionID = cs.CurrentSessionID()
+			}
+			evt := core.Event{Type: core.EventToolUse, ToolName: toolName, ToolInput: inputSummary, ToolCallID: callID, SessionID: sessionID}
 			select {
 			case cs.events <- evt:
 			case <-cs.ctx.Done():
@@ -1242,7 +1247,7 @@ func (cs *claudeSession) handleUser(raw map[string]any) {
 			continue
 		}
 		if contentType == "tool_result" {
-			isError, _ := item["is_error"].(bool)
+			isError, hasOutcome := item["is_error"].(bool)
 			var result string
 			switch c := item["content"].(type) {
 			case string:
@@ -1261,16 +1266,23 @@ func (cs *claudeSession) handleUser(raw map[string]any) {
 			if isError {
 				slog.Debug("claudeSession: tool error", "content_bytes", len(result))
 			}
-			success := !isError
-			code := 0
-			if isError {
-				code = 1
+			callID, _ := item["tool_use_id"].(string)
+			sessionID, _ := raw["session_id"].(string)
+			if sessionID == "" {
+				sessionID = cs.CurrentSessionID()
 			}
 			evt := core.Event{
-				Type:         core.EventToolResult,
-				ToolResult:   truncateToolResult(strings.TrimSpace(result), cs.toolResultMaxLen),
-				ToolExitCode: &code,
-				ToolSuccess:  &success,
+				Type: core.EventToolResult, ToolCallID: callID, SessionID: sessionID, ToolFinished: true,
+				ToolResult: truncateToolResult(strings.TrimSpace(result), cs.toolResultMaxLen),
+			}
+			// Preserve the existing compatibility mapping, but never invent an outcome
+			// if this adapter did not receive is_error.
+			if hasOutcome {
+				success, code := !isError, 0
+				if isError {
+					code = 1
+				}
+				evt.ToolExitCode, evt.ToolSuccess = &code, &success
 			}
 			select {
 			case cs.events <- evt:

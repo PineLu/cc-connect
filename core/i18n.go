@@ -201,6 +201,55 @@ const (
 	MsgCardStatusWorking         MsgKey = "card_status_working"
 	MsgCardStatusDone            MsgKey = "card_status_done"
 	MsgCardExecutionSteps        MsgKey = "card_execution_steps"
+	MsgCardReasoning             MsgKey = "card_reasoning"
+	MsgCardReasoningSteps        MsgKey = "card_reasoning_steps"
+	MsgRichToolLoadSkill         MsgKey = "rich_tool_loadskill"
+	MsgRichToolRead              MsgKey = "rich_tool_read"
+	MsgRichToolEdit              MsgKey = "rich_tool_edit"
+	MsgRichToolSearchTools       MsgKey = "rich_tool_searchtools"
+	MsgRichToolSearchWeb         MsgKey = "rich_tool_searchweb"
+	MsgRichToolFetchWeb          MsgKey = "rich_tool_fetchweb"
+	MsgRichToolSearchText        MsgKey = "rich_tool_searchtext"
+	MsgRichToolSearchFiles       MsgKey = "rich_tool_searchfiles"
+	MsgRichToolCommandIO         MsgKey = "rich_tool_commandio"
+	MsgRichToolRunCommand        MsgKey = "rich_tool_runcommand"
+	MsgRichToolBrowser           MsgKey = "rich_tool_browser"
+	MsgRichToolSubAgent          MsgKey = "rich_tool_subagent"
+	MsgRichToolRunTools          MsgKey = "rich_tool_runtools"
+	MsgRichToolUpdatePlan        MsgKey = "rich_tool_updateplan"
+	MsgRichToolCheck             MsgKey = "rich_tool_check"
+	MsgRichToolAnalyze           MsgKey = "rich_tool_analyze"
+	MsgRichToolMCP               MsgKey = "rich_tool_mcp"
+	MsgRichToolPermissions       MsgKey = "rich_tool_permissions"
+	MsgRichToolComputerUse       MsgKey = "rich_tool_computeruse"
+	MsgRichToolCodeInterpreter   MsgKey = "rich_tool_codeinterpreter"
+	MsgRichToolAskUser           MsgKey = "rich_tool_askuser"
+	MsgRichToolLSP               MsgKey = "rich_tool_lsp"
+	MsgRichToolSkillRead         MsgKey = "rich_tool_skillread"
+	MsgRichToolGit               MsgKey = "rich_tool_git"
+	MsgRichToolGitHub            MsgKey = "rich_tool_github"
+	MsgRichToolCCConnect         MsgKey = "rich_tool_ccconnect"
+	MsgRichToolRunTests          MsgKey = "rich_tool_runtests"
+	MsgRichToolBuild             MsgKey = "rich_tool_build"
+	MsgRichToolInspectProcess    MsgKey = "rich_tool_inspectprocess"
+	MsgRichToolInspectFiles      MsgKey = "rich_tool_inspectfiles"
+	MsgRichToolNetwork           MsgKey = "rich_tool_network"
+	MsgRichToolFileOperation     MsgKey = "rich_tool_fileoperation"
+	MsgRichToolWait              MsgKey = "rich_tool_wait"
+	MsgRichToolHidden            MsgKey = "rich_tool_hidden"
+	MsgRichToolThinking          MsgKey = "rich_tool_thinking"
+	MsgRichToolNoSteps           MsgKey = "rich_tool_nosteps"
+	MsgRichToolStatus            MsgKey = "rich_tool_status"
+	MsgRichToolExit              MsgKey = "rich_tool_exit"
+	MsgRichToolOK                MsgKey = "rich_tool_ok"
+	MsgRichToolFailed            MsgKey = "rich_tool_failed"
+	MsgRichToolCompleted         MsgKey = "rich_tool_completed"
+	MsgRichToolRunning           MsgKey = "rich_tool_running"
+	MsgRichToolPending           MsgKey = "rich_tool_pending"
+	MsgRichToolUnknown           MsgKey = "rich_tool_unknown"
+	MsgRichToolMoreLines         MsgKey = "rich_tool_morelines"
+	MsgRichToolTruncated         MsgKey = "rich_tool_truncated"
+	MsgRichToolLargeCard         MsgKey = "rich_tool_largecard"
 	MsgCardStatusError           MsgKey = "card_status_error"
 	MsgCardStatusStopped         MsgKey = "card_status_stopped"
 	MsgToolResult                MsgKey = "tool_result"
@@ -777,6 +826,55 @@ var messages = map[MsgKey]map[Language]string{
 	MsgCardStatusWaitingPermission: {LangEnglish: "Waiting for permission", LangChinese: "等待授权", LangTraditionalChinese: "等待授權", LangJapanese: "許可待ち", LangSpanish: "Esperando permiso"},
 	MsgCardStatusDone:              {LangEnglish: "Done", LangChinese: "已完成", LangTraditionalChinese: "已完成", LangJapanese: "完了", LangSpanish: "Completado"},
 	MsgCardExecutionSteps:          {LangEnglish: "Tools (%d)", LangChinese: "执行过程 · %d 步", LangTraditionalChinese: "執行過程 · %d 步", LangJapanese: "実行過程 · %d ステップ", LangSpanish: "Ejecución · Pasos: %d"},
+	MsgCardReasoning:               {LangEnglish: "Reasoning", LangChinese: "思考过程", LangTraditionalChinese: "思考過程", LangJapanese: "思考過程", LangSpanish: "Razonamiento"},
+	MsgCardReasoningSteps:          {LangEnglish: "Reasoning (%d)", LangChinese: "思考过程 · %d次", LangTraditionalChinese: "思考過程 · %d次", LangJapanese: "思考過程 · %d回", LangSpanish: "Razonamiento (%d)"},
+	MsgRichToolLoadSkill:           {LangEnglish: "Load skill", LangChinese: "加载技能", LangTraditionalChinese: "載入技能", LangJapanese: "スキルを読み込む", LangSpanish: "Cargar habilidad"},
+	MsgRichToolRead:                {LangEnglish: "Read", LangChinese: "读取文件", LangTraditionalChinese: "讀取檔案", LangJapanese: "ファイルを読む", LangSpanish: "Leer archivo"},
+	MsgRichToolEdit:                {LangEnglish: "Edit", LangChinese: "编辑文件", LangTraditionalChinese: "編輯檔案", LangJapanese: "ファイルを編集", LangSpanish: "Editar archivo"},
+	MsgRichToolSearchTools:         {LangEnglish: "Search tools", LangChinese: "搜索工具", LangTraditionalChinese: "搜尋工具", LangJapanese: "ツールを検索", LangSpanish: "Buscar herramientas"},
+	MsgRichToolSearchWeb:           {LangEnglish: "Search web", LangChinese: "网页搜索", LangTraditionalChinese: "網頁搜尋", LangJapanese: "ウェブ検索", LangSpanish: "Buscar en la web"},
+	MsgRichToolFetchWeb:            {LangEnglish: "Fetch web page", LangChinese: "读取网页", LangTraditionalChinese: "讀取網頁", LangJapanese: "ウェブページを取得", LangSpanish: "Obtener página web"},
+	MsgRichToolSearchText:          {LangEnglish: "Search text", LangChinese: "搜索文本", LangTraditionalChinese: "搜尋文字", LangJapanese: "テキスト検索", LangSpanish: "Buscar texto"},
+	MsgRichToolSearchFiles:         {LangEnglish: "Search files", LangChinese: "搜索文件", LangTraditionalChinese: "搜尋檔案", LangJapanese: "ファイル検索", LangSpanish: "Buscar archivos"},
+	MsgRichToolCommandIO:           {LangEnglish: "Command I/O", LangChinese: "命令交互", LangTraditionalChinese: "命令互動", LangJapanese: "コマンド入出力", LangSpanish: "E/S de comandos"},
+	MsgRichToolRunCommand:          {LangEnglish: "Run command", LangChinese: "执行命令", LangTraditionalChinese: "執行命令", LangJapanese: "コマンド実行", LangSpanish: "Ejecutar comando"},
+	MsgRichToolBrowser:             {LangEnglish: "Browser", LangChinese: "浏览器操作", LangTraditionalChinese: "瀏覽器操作", LangJapanese: "ブラウザー操作", LangSpanish: "Usar navegador"},
+	MsgRichToolSubAgent:            {LangEnglish: "Run sub-agent", LangChinese: "委派 Agent", LangTraditionalChinese: "委派 Agent", LangJapanese: "サブエージェント実行", LangSpanish: "Delegar agente"},
+	MsgRichToolRunTools:            {LangEnglish: "Run tools", LangChinese: "执行工具", LangTraditionalChinese: "執行工具", LangJapanese: "ツール実行", LangSpanish: "Ejecutar herramientas"},
+	MsgRichToolUpdatePlan:          {LangEnglish: "Update plan", LangChinese: "更新计划", LangTraditionalChinese: "更新計畫", LangJapanese: "計画を更新", LangSpanish: "Actualizar plan"},
+	MsgRichToolCheck:               {LangEnglish: "Check", LangChinese: "检查验证", LangTraditionalChinese: "檢查驗證", LangJapanese: "確認", LangSpanish: "Verificar"},
+	MsgRichToolAnalyze:             {LangEnglish: "Analyze", LangChinese: "分析", LangTraditionalChinese: "分析", LangJapanese: "分析", LangSpanish: "Analizar"},
+	MsgRichToolMCP:                 {LangEnglish: "MCP tool", LangChinese: "MCP 工具", LangTraditionalChinese: "MCP 工具", LangJapanese: "MCP ツール", LangSpanish: "Herramienta MCP"},
+	MsgRichToolPermissions:         {LangEnglish: "Permissions", LangChinese: "权限申请", LangTraditionalChinese: "權限申請", LangJapanese: "権限申請", LangSpanish: "Solicitar permiso"},
+	MsgRichToolComputerUse:         {LangEnglish: "Computer use", LangChinese: "电脑操作", LangTraditionalChinese: "電腦操作", LangJapanese: "PC 操作", LangSpanish: "Usar ordenador"},
+	MsgRichToolCodeInterpreter:     {LangEnglish: "Code interpreter", LangChinese: "代码执行", LangTraditionalChinese: "程式碼執行", LangJapanese: "コード実行", LangSpanish: "Ejecutar código"},
+	MsgRichToolAskUser:             {LangEnglish: "Ask user", LangChinese: "询问用户", LangTraditionalChinese: "詢問使用者", LangJapanese: "ユーザーに確認", LangSpanish: "Preguntar al usuario"},
+	MsgRichToolLSP:                 {LangEnglish: "LSP", LangChinese: "语言服务", LangTraditionalChinese: "語言服務", LangJapanese: "言語サービス", LangSpanish: "Servicio de lenguaje"},
+	MsgRichToolSkillRead:           {LangEnglish: "Skill Read", LangChinese: "读取技能", LangTraditionalChinese: "讀取技能", LangJapanese: "スキルを読む", LangSpanish: "Leer habilidad"},
+	MsgRichToolGit:                 {LangEnglish: "Git", LangChinese: "Git 操作", LangTraditionalChinese: "Git 操作", LangJapanese: "Git 操作", LangSpanish: "Git"},
+	MsgRichToolGitHub:              {LangEnglish: "GitHub", LangChinese: "GitHub 操作", LangTraditionalChinese: "GitHub 操作", LangJapanese: "GitHub 操作", LangSpanish: "GitHub"},
+	MsgRichToolCCConnect:           {LangEnglish: "cc-connect", LangChinese: "cc-connect", LangTraditionalChinese: "cc-connect", LangJapanese: "cc-connect", LangSpanish: "cc-connect"},
+	MsgRichToolRunTests:            {LangEnglish: "Run tests", LangChinese: "执行测试", LangTraditionalChinese: "執行測試", LangJapanese: "テスト実行", LangSpanish: "Ejecutar pruebas"},
+	MsgRichToolBuild:               {LangEnglish: "Build", LangChinese: "编译构建", LangTraditionalChinese: "編譯建置", LangJapanese: "ビルド", LangSpanish: "Compilar"},
+	MsgRichToolInspectProcess:      {LangEnglish: "Inspect process", LangChinese: "进程管理", LangTraditionalChinese: "程序管理", LangJapanese: "プロセス確認", LangSpanish: "Inspeccionar proceso"},
+	MsgRichToolInspectFiles:        {LangEnglish: "Inspect files", LangChinese: "查看文件", LangTraditionalChinese: "檢視檔案", LangJapanese: "ファイル確認", LangSpanish: "Inspeccionar archivos"},
+	MsgRichToolNetwork:             {LangEnglish: "Network", LangChinese: "网络请求", LangTraditionalChinese: "網路請求", LangJapanese: "ネットワーク", LangSpanish: "Red"},
+	MsgRichToolFileOperation:       {LangEnglish: "File operation", LangChinese: "文件操作", LangTraditionalChinese: "檔案操作", LangJapanese: "ファイル操作", LangSpanish: "Operación de archivos"},
+	MsgRichToolWait:                {LangEnglish: "Wait", LangChinese: "等待", LangTraditionalChinese: "等待", LangJapanese: "待機", LangSpanish: "Esperar"},
+	MsgRichToolHidden:              {LangEnglish: "... %d steps hidden", LangChinese: "… 已隐藏 %d 步", LangTraditionalChinese: "… 已隱藏 %d 步", LangJapanese: "… %d ステップを非表示", LangSpanish: "… %d pasos ocultos"},
+	MsgRichToolThinking:            {LangEnglish: "Thinking...", LangChinese: "思考中…", LangTraditionalChinese: "思考中…", LangJapanese: "思考中…", LangSpanish: "Razonando…"},
+	MsgRichToolNoSteps:             {LangEnglish: "No tool steps", LangChinese: "暂无执行步骤", LangTraditionalChinese: "暫無執行步驟", LangJapanese: "実行ステップなし", LangSpanish: "Sin pasos de herramientas"},
+	MsgRichToolStatus:              {LangEnglish: "status: %s", LangChinese: "状态：%s", LangTraditionalChinese: "狀態：%s", LangJapanese: "状態：%s", LangSpanish: "estado: %s"},
+	MsgRichToolExit:                {LangEnglish: "exit: %d", LangChinese: "退出码：%d", LangTraditionalChinese: "結束代碼：%d", LangJapanese: "終了コード：%d", LangSpanish: "salida: %d"},
+	MsgRichToolOK:                  {LangEnglish: "ok", LangChinese: "成功", LangTraditionalChinese: "成功", LangJapanese: "成功", LangSpanish: "correcto"},
+	MsgRichToolFailed:              {LangEnglish: "failed", LangChinese: "失败", LangTraditionalChinese: "失敗", LangJapanese: "失敗", LangSpanish: "fallido"},
+	MsgRichToolCompleted:           {LangEnglish: "completed", LangChinese: "已完成", LangTraditionalChinese: "已完成", LangJapanese: "完了", LangSpanish: "completado"},
+	MsgRichToolRunning:             {LangEnglish: "in_progress", LangChinese: "执行中", LangTraditionalChinese: "執行中", LangJapanese: "実行中", LangSpanish: "en ejecución"},
+	MsgRichToolPending:             {LangEnglish: "pending", LangChinese: "等待中", LangTraditionalChinese: "等待中", LangJapanese: "待機中", LangSpanish: "pendiente"},
+	MsgRichToolUnknown:             {LangEnglish: "unknown", LangChinese: "未知", LangTraditionalChinese: "未知", LangJapanese: "不明", LangSpanish: "desconocido"},
+	MsgRichToolMoreLines:           {LangEnglish: "(+%d more lines)", LangChinese: "（另有 %d 行）", LangTraditionalChinese: "（另有 %d 行）", LangJapanese: "（残り %d 行）", LangSpanish: "(+%d líneas más)"},
+	MsgRichToolTruncated:           {LangEnglish: "(truncated)", LangChinese: "（已截断）", LangTraditionalChinese: "（已截斷）", LangJapanese: "（省略）", LangSpanish: "(truncado)"},
+	MsgRichToolLargeCard:           {LangEnglish: "Card content is large; showing recent activity:", LangChinese: "卡片内容过长，仅展示最近活动：", LangTraditionalChinese: "卡片內容過長，僅展示最近活動：", LangJapanese: "カードが長いため最近の活動を表示：", LangSpanish: "Contenido extenso; actividad reciente:"},
 	MsgCardStatusError:             {LangEnglish: "Error", LangChinese: "失败", LangTraditionalChinese: "失敗", LangJapanese: "エラー", LangSpanish: "Error"},
 	MsgCardStatusStopped:           {LangEnglish: "Stopped", LangChinese: "已停止", LangTraditionalChinese: "已停止", LangJapanese: "停止済み", LangSpanish: "Detenido"},
 	MsgCardStopped: {

@@ -338,6 +338,33 @@ cc-connect: ✅ 这是一个 Node.js 项目，包含以下目录...
 
 ## Card 2.0 流式卡片的打字效果
 
+> 工具与思考面板的详细设计、实现及验证记录见[展示优化方案（2026-12-04）](plans/2026-12-04-feishu-rich-card-tool-display.md)。以下新增配置已在本地源码实现，尚未部署至生产服务。
+
+### 工具与思考明细（Rich Card full）
+
+两个面板使用白底、浅灰边框、右侧折叠箭头。简体中文标题为“思考过程 · N次”和“执行过程 · N 步”。工具默认采用紧凑布局：第一行展示原分类图标、名称、可观测开始时间、已结束耗时及状态符号（✓ 成功、✕ 失败、… 执行中、? 未知），第二行展示入参摘要，失败时追加可用的错误摘要。普通成功输出默认隐藏；明确 pending/in_progress 不采信临时成功或退出码，停止后未完成调用显示“? 未知”。未知事件、缺少可靠起止事件或缺少调用身份时不推断成功或精确耗时；时间为服务端观测时间，不等于 Agent 内部净执行时间。
+
+全局 `[display]` 与项目级 `[projects.display]` 均支持如下设置（项目显式值优先），显式管理 API reload 可重新加载：
+
+```toml
+[display]
+tool_display_language = "inherit"
+tool_display_style = "compact"
+tool_max_steps = 10
+thinking_max_steps = 10
+# tool_result_max_len = 30 # 省略时继承最终生效的 tool_max_len
+```
+
+| 配置项 | 默认及说明 |
+| --- | --- |
+| tool_display_language | inherit；工具名称跟随系统语言，可强制 en/zh/zh-TW/ja/es；不改变标题、提示、原始参数、结果或 Agent 回答语言 |
+| tool_display_style | compact；legacy 恢复富卡片工具的旧详细文本排列，不切换 card_mode |
+| tool_max_steps | 10；最近工具明细数量，1–50；窗口外最近失败优先占一条 |
+| thinking_max_steps | 10；最近思考明细数量，1–50 |
+| tool_result_max_len | 未设时继承最终 tool_max_len；独立限制结果摘要字符数，非正值沿用不截断语义，仍受适配器和卡片预算限制 |
+
+工具名称覆盖 33 种既有预定义分类（含命令细分）；先识别分类、提取和脱敏，再截断可展示入参。未知工具保留通用回退名称。28,000 字节活动明细保护仍生效：先压缩参数及结果，再减少较早普通明细；最近失败优先保留，错误摘要使用较宽的压缩预算。必要时实际展示少于配置上限，提示“已隐藏 N 步”反映实际省略明细，工具总次数不因面板截断而变化。极端情况下尝试保留独立活动摘要；若正文已耗尽预算，沿用正文兜底，不截断答案。思考标题统计面板记录数，不等同模型内部推理次数或 Footer 的思考段数。counts_only 和普通 legacy 路径不使用新布局。
+
 ### 只显示过程计数（可选）
 
 默认 `rich_activity_mode = "full"` 继续使用可折叠的 Reasoning / Tools 明细。
@@ -369,7 +396,7 @@ rich_activity_mode = "counts_only"
 它是基于可观测事件边界的估算，不是模型内部真实推理轮数。默认脚注及原思考事件口径不变。
 ACP v1 工具展示优先使用协议 `kind` 归一化类型，命令/路径及描述性 `title` 进入详情，由 `tool_max_len` 截断；
 同一会话中的 `toolCallId` 关联 rich card 工具行和增量结果，标题更新或同一调用 ID 的重复 tool_call 不会新增调用或重复工具行。
-未知分类与缺失字段按通用名称/详情降级；Claude Code 等原生适配器保留既有行为。
+未知分类与缺失字段按通用名称/详情降级；Claude Code 原生适配器传递 tool_use.id 与 tool_result.tool_use_id，按会话与调用 ID 关联并行结果。缺少可靠终态时保持未知。
 最终回答超过飞书单卡最多 5 个 Markdown 表格时，仍按原有逻辑拆成多张 Card 2.0，
 保留后续表格的正常格式；兜底发送会将预构建的卡片 JSON 按交互卡片发送。
 

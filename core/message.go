@@ -517,6 +517,8 @@ type Event struct {
 	ToolStatus               string         // optional status for EventToolResult (e.g. completed/failed)
 	ToolExitCode             *int           // optional exit code for EventToolResult
 	ToolSuccess              *bool          // optional success flag for EventToolResult
+	ToolFinished             bool           // adapter confirms terminal tool result, even if outcome is unknown
+	ToolObservedAt           time.Time      // local receipt time for tool events
 	SessionID                string         // agent-managed session ID for conversation continuity
 	RequestID                string         // unique request ID for EventPermissionRequest
 	Questions                []UserQuestion // populated when ToolName == "AskUserQuestion"

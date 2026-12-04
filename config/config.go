@@ -219,6 +219,11 @@ const (
 
 // DisplayConfig controls how intermediate messages (thinking, tool output) are shown.
 type DisplayConfig struct {
+	ToolDisplayLanguage   *string `toml:"tool_display_language,omitempty"`
+	ToolDisplayStyle      *string `toml:"tool_display_style,omitempty"`
+	ToolMaxSteps          *int    `toml:"tool_max_steps,omitempty"`
+	ThinkingMaxSteps      *int    `toml:"thinking_max_steps,omitempty"`
+	ToolResultMaxLen      *int    `toml:"tool_result_max_len,omitempty"`
 	Mode                  *string `toml:"mode"`               // "full" (default), "compact", or "quiet"
 	CardMode              *string `toml:"card_mode"`          // "legacy" (default) or "rich" (Card 2.0 Feishu)
 	RichActivityMode      *string `toml:"rich_activity_mode"` // "full" (default) or "counts_only" for active rich cards
@@ -1263,9 +1268,59 @@ func EffectiveCardHeaderOptions(cfg *Config, proj *ProjectConfig) (style, tag st
 	return
 }
 
+// EffectiveRichToolDisplay merges rich-card-only settings without changing legacy display defaults.
+func EffectiveRichToolDisplay(cfg *Config, proj *ProjectConfig) (language, style string, toolSteps, thinkingSteps int, resultLen *int) {
+	language, style, toolSteps, thinkingSteps = "inherit", "compact", 10, 10
+	apply := func(d *DisplayConfig) {
+		if d == nil {
+			return
+		}
+		if d.ToolDisplayLanguage != nil {
+			language = *d.ToolDisplayLanguage
+		}
+		if d.ToolDisplayStyle != nil {
+			style = *d.ToolDisplayStyle
+		}
+		if d.ToolMaxSteps != nil {
+			toolSteps = *d.ToolMaxSteps
+		}
+		if d.ThinkingMaxSteps != nil {
+			thinkingSteps = *d.ThinkingMaxSteps
+		}
+		if d.ToolResultMaxLen != nil {
+			resultLen = d.ToolResultMaxLen
+		}
+	}
+	apply(&cfg.Display)
+	if proj != nil {
+		apply(proj.Display)
+	}
+	return
+}
+
 func validateDisplayConfig(prefix string, display *DisplayConfig) error {
 	if display == nil {
 		return nil
+	}
+	if display.ToolDisplayLanguage != nil {
+		switch *display.ToolDisplayLanguage {
+		case "inherit", "zh", "en", "zh-TW", "ja", "es":
+		default:
+			return fmt.Errorf("config: %s.tool_display_language must be inherit, zh, en, zh-TW, ja or es", prefix)
+		}
+	}
+	if display.ToolDisplayStyle != nil && *display.ToolDisplayStyle != "compact" && *display.ToolDisplayStyle != "legacy" {
+		return fmt.Errorf("config: %s.tool_display_style must be compact or legacy", prefix)
+	}
+	for _, field := range []struct {
+		key   string
+		value *int
+	}{
+		{"tool_max_steps", display.ToolMaxSteps}, {"thinking_max_steps", display.ThinkingMaxSteps},
+	} {
+		if field.value != nil && (*field.value < 1 || *field.value > 50) {
+			return fmt.Errorf("config: %s.%s must be between 1 and 50", prefix, field.key)
+		}
 	}
 	if display.CardHeaderStyle != nil && *display.CardHeaderStyle != "legacy" && *display.CardHeaderStyle != "avatar" {
 		return fmt.Errorf("config: %s.card_header_style must be legacy or avatar", prefix)
@@ -4066,6 +4121,16 @@ func GetGlobalSettings() map[string]any {
 	} else {
 		result["tool_max_len"] = 500
 	}
+	language, style, toolSteps, thinkingSteps, resultLen := EffectiveRichToolDisplay(cfg, nil)
+	result["tool_display_language"] = language
+	result["tool_display_style"] = style
+	result["tool_max_steps"] = toolSteps
+	result["thinking_max_steps"] = thinkingSteps
+	if resultLen != nil {
+		result["tool_result_max_len"] = *resultLen
+	} else {
+		result["tool_result_max_len"] = result["tool_max_len"]
+	}
 	if cfg.Display.HistoryMaxLen != nil {
 		result["history_max_len"] = *cfg.Display.HistoryMaxLen
 	} else {
@@ -4104,19 +4169,24 @@ func GetGlobalSettings() map[string]any {
 
 // GlobalSettingsUpdate holds fields to update in global config.
 type GlobalSettingsUpdate struct {
-	Language           *string `json:"language"`
-	AttachmentSend     *string `json:"attachment_send"`
-	LogLevel           *string `json:"log_level"`
-	IdleTimeoutMins    *int    `json:"idle_timeout_mins"`
-	ThinkingMessages   *bool   `json:"thinking_messages"`
-	ThinkingMaxLen     *int    `json:"thinking_max_len"`
-	ToolMessages       *bool   `json:"tool_messages"`
-	ToolMaxLen         *int    `json:"tool_max_len"`
-	StreamPreviewOn    *bool   `json:"stream_preview_enabled"`
-	StreamPreviewIntMs *int    `json:"stream_preview_interval_ms"`
-	RateLimitMax       *int    `json:"rate_limit_max_messages"`
-	RateLimitWindow    *int    `json:"rate_limit_window_secs"`
-	QueueMaxDepth      *int    `json:"queue_max_depth"`
+	ToolDisplayLanguage *string `json:"tool_display_language"`
+	ToolDisplayStyle    *string `json:"tool_display_style"`
+	ToolMaxSteps        *int    `json:"tool_max_steps"`
+	ThinkingMaxSteps    *int    `json:"thinking_max_steps"`
+	ToolResultMaxLen    *int    `json:"tool_result_max_len"`
+	Language            *string `json:"language"`
+	AttachmentSend      *string `json:"attachment_send"`
+	LogLevel            *string `json:"log_level"`
+	IdleTimeoutMins     *int    `json:"idle_timeout_mins"`
+	ThinkingMessages    *bool   `json:"thinking_messages"`
+	ThinkingMaxLen      *int    `json:"thinking_max_len"`
+	ToolMessages        *bool   `json:"tool_messages"`
+	ToolMaxLen          *int    `json:"tool_max_len"`
+	StreamPreviewOn     *bool   `json:"stream_preview_enabled"`
+	StreamPreviewIntMs  *int    `json:"stream_preview_interval_ms"`
+	RateLimitMax        *int    `json:"rate_limit_max_messages"`
+	RateLimitWindow     *int    `json:"rate_limit_window_secs"`
+	QueueMaxDepth       *int    `json:"queue_max_depth"`
 }
 
 // SaveGlobalSettings persists global settings to config.toml.
@@ -4172,6 +4242,24 @@ func SaveGlobalSettings(u GlobalSettingsUpdate) error {
 	}
 	if u.QueueMaxDepth != nil {
 		cfg.Queue.MaxDepth = u.QueueMaxDepth
+	}
+	if u.ToolDisplayLanguage != nil {
+		cfg.Display.ToolDisplayLanguage = u.ToolDisplayLanguage
+	}
+	if u.ToolDisplayStyle != nil {
+		cfg.Display.ToolDisplayStyle = u.ToolDisplayStyle
+	}
+	if u.ToolMaxSteps != nil {
+		cfg.Display.ToolMaxSteps = u.ToolMaxSteps
+	}
+	if u.ThinkingMaxSteps != nil {
+		cfg.Display.ThinkingMaxSteps = u.ThinkingMaxSteps
+	}
+	if u.ToolResultMaxLen != nil {
+		cfg.Display.ToolResultMaxLen = u.ToolResultMaxLen
+	}
+	if err := validateDisplayConfig("display", &cfg.Display); err != nil {
+		return err
 	}
 	return saveSettingsDocument(data, cfg, globalSettingsEdits(u))
 }

@@ -341,8 +341,10 @@ type DisplayCfg struct {
 	CardMode         string // "legacy" (default) or "rich" (Card 2.0 Feishu)
 	RichActivityMode string // "full" (default) or "counts_only" for streaming rich cards
 	ThinkingMessages bool
-	ThinkingMaxLen   int // max runes for thinking preview; 0 = no truncation
-	ToolMaxLen       int // max runes for tool use preview; 0 = no truncation
+	ThinkingMaxLen   int  // max runes for thinking preview; 0 = no truncation
+	ToolMaxLen       int  // max runes for tool use preview; 0 = no truncation
+	ToolResultMaxLen *int // nil inherits ToolMaxLen
+	RichToolDisplay  RichToolDisplayConfig
 	ToolMessages     bool
 	HistoryMaxLen    *int // max runes for /history entries; nil = default, 0 = no truncation
 	HideAgentFooter  bool // strip model/token footer lines emitted as agent text
@@ -992,6 +994,17 @@ func (e *Engine) SetTTSSaveFunc(fn func(mode string) error) {
 // SetDisplayConfig overrides the default truncation settings.
 func (e *Engine) SetDisplayConfig(cfg DisplayCfg) {
 	e.display = cfg
+	for _, p := range e.platforms {
+		if setter, ok := p.(RichToolDisplaySetter); ok {
+			setter.SetRichToolDisplay(cfg.RichToolDisplay)
+		}
+	}
+}
+func (e *Engine) richToolResultLimit() int {
+	if e.display.ToolResultMaxLen != nil {
+		return *e.display.ToolResultMaxLen
+	}
+	return e.display.ToolMaxLen
 }
 
 // SetInstantReply configures the immediate confirmation reply.
@@ -6164,8 +6177,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		return ctx
 	}
 	renderRichCard := func(p Platform, status CardStatus, title string, steps []ToolStep, body string, streaming bool, footer string, countsOnly bool) string {
-		if templates, ok := p.(CardTemplateSupport); ok && templates.CardTemplatesEnabled() {
-			return templates.BuildRichCardWithTemplateData(status, title, steps, body, streaming, footer, countsOnly, cardData())
+		if templates, ok := p.(CardTemplateSupport); ok {
+			_, presentation := p.(RichToolDisplaySetter)
+			if presentation || templates.CardTemplatesEnabled() {
+				return templates.BuildRichCardWithTemplateData(status, title, steps, body, streaming, footer, countsOnly, cardData())
+			}
 		}
 		if countsOnly {
 			return p.(RichCardCountsRenderer).BuildRichCardCounts(status, title, thinkingEvents, toolCount, body, streaming, footer)
@@ -6490,6 +6506,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			})
 		}
 
+		if event.Type == EventToolUse || event.Type == EventToolResult {
+			event.ToolObservedAt = time.Now()
+		}
 		// Some ACP peers send tool_call again when the operation becomes
 		// concrete. Treat repeated scoped IDs as updates, not new calls.
 		if event.Type == EventToolUse && event.ToolCallID != "" {
@@ -6646,17 +6665,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					break
 				}
 				if !countsOnly {
-					summary := truncateIf(formatToolInput(event.ToolName, event.ToolInput), e.display.ToolMaxLen)
-					if event.ToolCallID != "" {
-						toolSteps = append(toolSteps, ToolStep{
-							Kind: ToolStepKindTool, Name: event.ToolName, Summary: summary,
-							ToolCallID: event.ToolCallID, ToolSessionID: event.SessionID,
-							Status: event.ToolStatus,
-							Done:   event.ToolStatus == "completed" || event.ToolStatus == "failed",
-						})
-					} else {
-						toolSteps = appendToolStep(toolSteps, event.ToolName, summary)
-					}
+					formatter, _ := p.(RichToolInputFormatter)
+					toolSteps = appendRichToolUse(toolSteps, event, e.display.ToolMaxLen, formatter)
 				}
 				if cardMessageID == nil {
 					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
@@ -6806,16 +6816,21 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					result = strings.TrimSpace(event.Content)
 				}
 				if result != "" {
-					result = truncateIf(result, e.display.ToolMaxLen)
+					limit := e.display.ToolMaxLen
+					if hasRichCard {
+						limit = e.richToolResultLimit()
+					}
+					result = truncateIf(result, limit)
 				}
 				// Metadata-only ACP updates refresh the existing rich row but
 				// should not emit standalone legacy result messages.
-				if event.ToolCallID != "" && !hasRichCard && result == "" {
+				if event.ToolCallID != "" && !hasRichCard && result == "" && event.ToolSuccess == nil && event.ToolExitCode == nil {
 					break
 				}
-				if result != "" || event.ToolStatus != "" || event.ToolExitCode != nil || event.ToolSuccess != nil || (event.ToolCallID != "" && hasRichCard) {
+				if result != "" || event.ToolStatus != "" || event.ToolExitCode != nil || event.ToolSuccess != nil || event.ToolFinished || (event.ToolCallID != "" && hasRichCard) {
 					if hasRichCard {
-						toolSteps = mergeRichToolResult(toolSteps, event, result, e.display.ToolMaxLen)
+						formatter, _ := p.(RichToolInputFormatter)
+						toolSteps = mergeRichToolResult(toolSteps, event, result, e.display.ToolMaxLen, formatter)
 						if len(toolSteps) == 0 && event.ToolCallID != "" {
 							break
 						}
@@ -8036,86 +8051,142 @@ channelClosed:
 	}
 }
 
-func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen int) []ToolStep {
+func richToolInput(step *ToolStep, input string, maxLen int, formatter RichToolInputFormatter) {
+	input = strings.TrimSpace(formatToolInput(step.Name, input))
+	if formatter != nil {
+		step.Summary, step.DisplayTitle, step.DisplayIcon = formatter.PrepareRichToolInput(step.Name, input, maxLen)
+	} else {
+		step.Summary = truncateIf(input, maxLen)
+	}
+}
+
+func toolEventTerminal(event Event) bool {
+	// Explicit non-terminal lifecycle status wins over provisional outcome
+	// fields. A pending/running update is not evidence of completion.
+	if event.ToolStatus == "pending" || event.ToolStatus == "in_progress" {
+		return false
+	}
+	return event.ToolFinished || event.ToolStatus == "completed" || event.ToolStatus == "failed" ||
+		(event.Type == EventToolResult && (event.ToolSuccess != nil || event.ToolExitCode != nil))
+}
+
+func appendRichToolUse(steps []ToolStep, event Event, maxLen int, formatter RichToolInputFormatter) []ToolStep {
+	step := ToolStep{Kind: ToolStepKindTool, Name: event.ToolName, ToolCallID: event.ToolCallID,
+		ToolSessionID: event.SessionID, Status: event.ToolStatus, Done: toolEventTerminal(event)}
+	if step.Done {
+		step.ExitCode, step.Success = event.ToolExitCode, event.ToolSuccess
+	}
+	richToolInput(&step, event.ToolInput, maxLen, formatter)
+	if !step.Done && event.ToolStatus != "pending" {
+		step.StartedAt = event.ToolObservedAt
+	}
+	if step.Done {
+		step.FinishedAt = event.ToolObservedAt
+	}
+	// Preserve the existing checklist coalescing only for ID-less events.
+	if event.ToolCallID == "" && strings.EqualFold(event.ToolName, "TodoWrite") {
+		for i := len(steps) - 1; i >= 0; i-- {
+			if steps[i].Kind == ToolStepKindTool && steps[i].ToolCallID == "" && strings.EqualFold(steps[i].Name, event.ToolName) {
+				steps[i] = step
+				return steps
+			}
+		}
+	}
+	return append(steps, step)
+}
+
+func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen int, formatters ...RichToolInputFormatter) []ToolStep {
+	var formatter RichToolInputFormatter
+	if len(formatters) > 0 {
+		formatter = formatters[0]
+	}
 	toolName := strings.TrimSpace(event.ToolName)
 	if toolName == "" {
 		toolName = "Tool"
 	}
-
 	idx := -1
 	for i := len(steps) - 1; i >= 0; i-- {
-		if steps[i].Kind == ToolStepKindThinking {
+		step := &steps[i]
+		if step.Kind == ToolStepKindThinking {
 			continue
 		}
 		if event.ToolCallID != "" {
-			if steps[i].ToolCallID == event.ToolCallID && steps[i].ToolSessionID == event.SessionID {
+			if step.ToolCallID == event.ToolCallID && step.ToolSessionID == event.SessionID {
 				idx = i
 				break
 			}
 			continue
 		}
-		if steps[i].ToolCallID == "" && (strings.TrimSpace(steps[i].Name) == "" || strings.TrimSpace(steps[i].Name) == toolName) {
+		// ID-less adapters can only be associated when an exact named,
+		// unfinished candidate is unique. Never guess among parallel calls.
+		if event.ToolName != "" && step.ToolCallID == "" && !step.Done && strings.EqualFold(strings.TrimSpace(step.Name), toolName) {
+			if idx >= 0 {
+				return steps
+			}
 			idx = i
-			break
 		}
 	}
 	if idx == -1 {
-		// Ignore metadata-only updates to calls whose row is not present
-		// (e.g. a late update after a rich-card segment was detached).
+		// Ignore orphan metadata-only updates, including late duplicate completion.
 		if event.ToolCallID != "" && result == "" && strings.TrimSpace(event.ToolInput) == "" {
 			return steps
 		}
-		summary := strings.TrimSpace(formatToolInput(toolName, event.ToolInput))
-		if summary != "" {
-			summary = truncateIf(summary, maxLen)
+		// Without an ID or a reliable name an anonymous result is not evidence
+		// about any existing tool. Keep the rows' outcomes unknown.
+		if event.ToolCallID == "" && event.ToolName == "" {
+			return steps
 		}
-		steps = append(steps, ToolStep{
-			Kind:          ToolStepKindTool,
-			Name:          toolName,
-			Summary:       summary,
-			ToolCallID:    event.ToolCallID,
-			ToolSessionID: event.SessionID,
-		})
+		step := ToolStep{Kind: ToolStepKindTool, Name: toolName, ToolCallID: event.ToolCallID, ToolSessionID: event.SessionID}
+		richToolInput(&step, event.ToolInput, maxLen, formatter)
+		steps = append(steps, step)
 		idx = len(steps) - 1
 	}
-
-	if event.ToolCallID != "" {
-		// Apply only fields carried by the partial update; a status-only
-		// completion must not erase previously displayed input or output.
-		step := &steps[idx]
-		if toolName != "tool" && toolName != "Tool" {
-			step.Name = toolName
-		}
-		if strings.TrimSpace(event.ToolInput) != "" {
-			step.Summary = truncateIf(strings.TrimSpace(formatToolInput(step.Name, event.ToolInput)), maxLen)
-		}
-		if result != "" {
-			step.Result = result
-		}
-		if event.ToolStatus != "" {
-			terminal := event.ToolStatus == "completed" || event.ToolStatus == "failed"
-			if !step.Done || terminal {
+	step := &steps[idx]
+	if toolName != "tool" && toolName != "Tool" && (step.Name == "" || event.ToolCallID != "") {
+		step.Name = toolName
+	}
+	if step.Kind == "" {
+		step.Kind = ToolStepKindTool
+	}
+	if strings.TrimSpace(event.ToolInput) != "" && (event.ToolCallID != "" || step.Summary == "") {
+		richToolInput(step, event.ToolInput, maxLen, formatter)
+	}
+	// A pending call becomes observable running at its first in-progress update.
+	if !step.Done && step.StartedAt.IsZero() && event.ToolStatus == "in_progress" {
+		step.StartedAt = event.ToolObservedAt
+	}
+	terminal := toolEventTerminal(event)
+	if !step.Done || terminal {
+		failed := step.Status == "failed" || (step.Success != nil && !*step.Success) || (step.ExitCode != nil && *step.ExitCode != 0)
+		incomingFailure := terminal && (event.ToolStatus == "failed" || (event.ToolSuccess != nil && !*event.ToolSuccess) || (event.ToolExitCode != nil && *event.ToolExitCode != 0))
+		if !failed || incomingFailure {
+			if event.ToolStatus != "" {
 				step.Status = event.ToolStatus
-				step.Done = terminal
+			} else if terminal && (step.Status == "pending" || step.Status == "in_progress") {
+				// A reliable result can complete a call whose last lifecycle
+				// update was non-terminal, even if the result has no status.
+				step.Status = ""
+			}
+			if terminal && event.ToolSuccess != nil {
+				step.Success = event.ToolSuccess
+			}
+			if terminal && event.ToolExitCode != nil {
+				step.ExitCode = event.ToolExitCode
+			}
+			if result != "" {
+				step.Result = result
 			}
 		}
-		return steps
+		if terminal {
+			step.Done = true
+			if step.FinishedAt.IsZero() && (step.StartedAt.IsZero() || !event.ToolObservedAt.Before(step.StartedAt)) {
+				step.FinishedAt = event.ToolObservedAt
+			}
+		} else if event.ToolCallID == "" && event.ToolStatus != "pending" && event.ToolStatus != "in_progress" {
+			// An ID-less result with no explicit outcome is terminal but unknown.
+			step.Done = true
+		}
 	}
-
-	if strings.TrimSpace(steps[idx].Name) == "" {
-		steps[idx].Name = toolName
-	}
-	if steps[idx].Kind == "" {
-		steps[idx].Kind = ToolStepKindTool
-	}
-	if strings.TrimSpace(steps[idx].Summary) == "" && strings.TrimSpace(event.ToolInput) != "" {
-		steps[idx].Summary = truncateIf(strings.TrimSpace(formatToolInput(toolName, event.ToolInput)), maxLen)
-	}
-	steps[idx].Result = result
-	steps[idx].Status = strings.TrimSpace(event.ToolStatus)
-	steps[idx].ExitCode = event.ToolExitCode
-	steps[idx].Success = event.ToolSuccess
-	steps[idx].Done = true
 	return steps
 }
 

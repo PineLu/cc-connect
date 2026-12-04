@@ -1810,3 +1810,34 @@ func TestHandleResultKeepsLiveAssistantUsage(t *testing.T) {
 		t.Errorf("OutputTokens = %d, want 406 (result is authoritative for output)", u.OutputTokens)
 	}
 }
+
+func TestClaudeRichToolCallIdentity(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cs := &claudeSession{events: make(chan core.Event, 8), ctx: ctx}
+	cs.alive.Store(true)
+	cs.handleAssistant(map[string]any{"session_id": "s", "message": map[string]any{"content": []any{
+		map[string]any{"type": "tool_use", "id": "tool-a", "name": "Bash", "input": map[string]any{"command": "pwd"}},
+		map[string]any{"type": "tool_use", "id": "tool-b", "name": "Bash", "input": map[string]any{"command": "ls"}},
+	}}})
+	cs.handleUser(map[string]any{"session_id": "s", "message": map[string]any{"content": []any{
+		map[string]any{"type": "tool_result", "tool_use_id": "tool-b", "is_error": false, "content": "ok"},
+		map[string]any{"type": "tool_result", "tool_use_id": "tool-a", "content": "unknown"},
+	}}})
+	for i, want := range []string{"tool-a", "tool-b", "tool-b", "tool-a"} {
+		select {
+		case ev := <-cs.events:
+			if ev.ToolCallID != want || ev.SessionID != "s" {
+				t.Fatalf("identity %d: %+v", i, ev)
+			}
+			if i == 2 && (!ev.ToolFinished || ev.ToolSuccess == nil || !*ev.ToolSuccess) {
+				t.Fatalf("success not preserved: %+v", ev)
+			}
+			if i == 3 && (!ev.ToolFinished || ev.ToolSuccess != nil || ev.ToolExitCode != nil) {
+				t.Fatalf("invented success: %+v", ev)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("missing tool event")
+		}
+	}
+}

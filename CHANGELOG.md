@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Feishu Rich Card (fork, 2026-12-04)**: unify outlined tool/reasoning panels and localize titles, 33 tool display labels and activity prompts; default compact tool rows show observed start time, elapsed time, and explicit outcome, with failure-only result details. Add global/project `tool_display_language`, `tool_display_style`, `tool_max_steps`, `thinking_max_steps`, and `tool_result_max_len` with explicit reload and legacy layout fallback. Preserve original counts across panel compaction and existing body/header/footer behavior. Associate Claude tool results by call ID, preserve ACP identity and reject provisional success/exit data while a call is pending or running. Preserve the most recent confirmed failure across configured windows and byte-budget compaction, shorten text before dropping rows, and keep total/hidden counts accurate. See `docs/plans/2026-12-04-feishu-rich-card-tool-display.md` for validation and pending live acceptance.
+
 - **Feishu/Lark**: Do not insert an empty Reasoning panel during normal answer streaming; retain the waiting placeholder only for an actual thinking state without answer text.
 - **Feishu/Lark**: Localize the rich-card tool panel title as 执行过程 · N 步 in Chinese; preserve tool rows, counts, and English compatibility.
 - **Feishu/Lark**: Optional robot avatar and independently templated neutral header tag, with global/project overrides and shared persistent image-key caching. Header, tag and summary templates support `{{.BotName}}` from existing bot-info metadata. Status colors, streaming body, and default card behavior are preserved.

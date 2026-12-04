@@ -341,3 +341,20 @@ func TestSummarizeACPToolInput(t *testing.T) {
 		})
 	}
 }
+
+func TestMapSessionUpdate_ParallelFailureOutOfOrder(t *testing.T) {
+	payloads := []string{
+		`{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"a","title":"Bash","kind":"execute","status":"pending"}}`,
+		`{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"b","title":"Bash","kind":"execute","status":"in_progress"}}`,
+		`{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"b","status":"failed","content":[{"type":"content","content":{"type":"text","text":"failure-b"}}]}}`,
+		`{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"in_progress"}}`,
+	}
+	for i, raw := range payloads {
+		evs := mapSessionUpdate("", json.RawMessage(raw), "")
+		ids := []string{"a", "b", "b", "a"}
+		statuses := []string{"pending", "in_progress", "failed", "in_progress"}
+		if len(evs) != 1 || evs[0].SessionID != "s" || evs[0].ToolCallID != ids[i] || evs[0].ToolStatus != statuses[i] {
+			t.Fatalf("event %d: %+v", i, evs)
+		}
+	}
+}

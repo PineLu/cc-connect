@@ -231,6 +231,7 @@ type Platform struct {
 	useInteractiveCard         bool
 	streamingConfig            map[string]any
 	cardTemplates              atomic.Pointer[feishuCardTemplates]
+	richToolDisplay            atomic.Pointer[core.RichToolDisplayConfig]
 	avatar                     botAvatarLifecycle
 	self                       core.Platform
 	reactionEmoji              string
@@ -8619,6 +8620,10 @@ func humanizeToolName(toolName string) string {
 }
 
 func buildToolDisplay(toolName, detail string) toolDisplay {
+	return buildToolDisplayLocalized(toolName, detail, nil)
+}
+
+func buildToolDisplayLocalized(toolName, detail string, localize core.Localizer) toolDisplay {
 	desc := resolveToolDescriptor(toolName)
 	title := humanizeToolName(toolName)
 	icon := defaultToolIcon
@@ -8632,7 +8637,7 @@ func buildToolDisplay(toolName, detail string) toolDisplay {
 	rawDetail := strings.TrimSpace(detail)
 	structured := false
 	if desc != nil {
-		if extracted := extractToolDetailFromJSON(rawDetail, *desc); extracted != "" {
+		if extracted := extractToolDetailFromJSON(rawDetail, *desc, localize); extracted != "" {
 			// Long fields are already capped one by one, keeping short ones
 			// such as cwd/timeout/filePath visible.
 			rawDetail = extracted
@@ -8643,7 +8648,7 @@ func buildToolDisplay(toolName, detail string) toolDisplay {
 	}
 	cleanDetail := sanitizeToolDetail(sanitizer, rawDetail)
 	if !structured {
-		cleanDetail = truncateToolDetail(cleanDetail)
+		cleanDetail = truncateToolDetail(cleanDetail, localize)
 	}
 	if desc != nil && desc.Title == "Read" && isSkillPathValue(cleanDetail) {
 		title = "Skill Read"
@@ -8711,7 +8716,7 @@ func commandHasAnyPrefix(command string, prefixes ...string) bool {
 	return false
 }
 
-func extractToolDetailFromJSON(text string, desc toolDescriptor) string {
+func extractToolDetailFromJSON(text string, desc toolDescriptor, localizers ...core.Localizer) string {
 	text = strings.TrimSpace(text)
 	if text == "" || len(desc.ParamKeys) == 0 {
 		return ""
@@ -8723,7 +8728,7 @@ func extractToolDetailFromJSON(text string, desc toolDescriptor) string {
 				if value := extractScalarText(params[key]); value != "" {
 					value = sanitizeToolDetail(desc.Sanitizer, value)
 					if isLongToolDetailKey(key) {
-						value = truncateToolDetail(value)
+						value = truncateToolDetail(value, localizers...)
 					}
 					details = append(details, key+": "+value)
 				}
@@ -8789,19 +8794,23 @@ func isLongToolDetailKey(key string) bool {
 
 // truncateToolDetail keeps the first maxToolDetailLines lines (and at most
 // maxToolDetailRunes runes) of a tool detail and notes how much was dropped.
-func truncateToolDetail(value string) string {
+func truncateToolDetail(value string, localizers ...core.Localizer) string {
+	var localize core.Localizer
+	if len(localizers) > 0 {
+		localize = localizers[0]
+	}
 	value = strings.ReplaceAll(value, "\r\n", "\n")
 	lines := strings.Split(value, "\n")
 	note := ""
 	if len(lines) > maxToolDetailLines {
-		note = fmt.Sprintf("(+%d more lines)", len(lines)-maxToolDetailLines)
+		note = fmt.Sprintf(richToolText(localize, core.MsgRichToolMoreLines), len(lines)-maxToolDetailLines)
 		lines = lines[:maxToolDetailLines]
 	}
 	kept := strings.Join(lines, "\n")
 	if runes := []rune(kept); len(runes) > maxToolDetailRunes {
 		kept = string(runes[:maxToolDetailRunes])
 		if note == "" {
-			note = "(truncated)"
+			note = richToolText(localize, core.MsgRichToolTruncated)
 		}
 	}
 	if note == "" {
@@ -9667,13 +9676,6 @@ func splitRichStepsByLane(steps []core.ToolStep) (reasoning []core.ToolStep, too
 	return reasoning, tools
 }
 
-func richLaneTitle(label string, count int) string {
-	if count > 0 {
-		return fmt.Sprintf("%s (%d)", label, count)
-	}
-	return label
-}
-
 func richStepRowContent(step core.ToolStep) string {
 	body := richStepBody(step)
 	if step.Kind == core.ToolStepKindThinking {
@@ -9717,37 +9719,21 @@ func richPlaceholderElement(text string) map[string]any {
 	}
 }
 
-func richPanelElements(steps []core.ToolStep, emptyText string) []map[string]any {
-	if len(steps) == 0 {
-		return []map[string]any{richPlaceholderElement(emptyText)}
-	}
-	const maxPanelSteps = 10
-	visible := steps
-	hidden := 0
-	if len(steps) > maxPanelSteps {
-		hidden = len(steps) - maxPanelSteps
-		visible = steps[hidden:]
-	}
-	elements := make([]map[string]any, 0, len(visible)+1)
-	if hidden > 0 {
-		elements = append(elements, richPlaceholderElement(fmt.Sprintf("... %d earlier steps hidden", hidden)))
-	}
-	for _, step := range visible {
-		elements = append(elements, richStepElement(step))
-	}
-	return elements
-}
-
 // buildRichPanel panels start collapsed for the same reason as buildProgressPanel.
 func buildRichPanel(title string, elements []map[string]any) map[string]any {
 	return map[string]any{
 		"tag":              "collapsible_panel",
 		"expanded":         false,
-		"background_color": "grey",
+		"background_color": "bg-white",
 		"header": map[string]any{
 			"title": map[string]any{"tag": "plain_text", "content": title},
+			"icon": map[string]any{
+				"tag": "standard_icon", "token": "down-small-ccm_outlined", "color": "grey", "size": "16px 16px",
+			},
+			"icon_position":       "right",
+			"icon_expanded_angle": -180,
 		},
-		"border":           map[string]any{"color": "grey"},
+		"border":           map[string]any{"color": "grey-300", "corner_radius": "8px"},
 		"vertical_spacing": "8px",
 		"padding":          "4px 8px",
 		"elements":         elements,
@@ -9768,13 +9754,25 @@ type richCardOptions struct {
 	titleSuffix     string
 	avatarKey       string
 	botName         string
-	toolTitleFormat string
+	richDisplay     *core.RichToolDisplayConfig
+	localizer       core.Localizer
+	panelTotals     *[2]int
 }
 
 // buildRichCard renders a Card 2.0 "single-card" turn with collapsible
 // reasoning/tool panels, streaming markdown body, status-colored header, and a
 // pre-composed multi-line statusFooter (engine-owned, includes elapsed).
 func buildRichCard(status core.CardStatus, _ string, steps []core.ToolStep, markdown string, streaming bool, statusFooter string, options ...richCardOptions) string {
+	// Keep original lane counts across each byte-budget retry. Copy options
+	// before setting totals so no shared caller state is mutated.
+	if len(options) == 0 {
+		options = []richCardOptions{{}}
+	} else {
+		options = append([]richCardOptions(nil), options...)
+	}
+	reasoning, tools := splitRichStepsByLane(steps)
+	totals := [2]int{len(reasoning), len(tools)}
+	options[0].panelTotals = &totals
 	b, err := buildRichCardJSONBytes(status, steps, markdown, streaming, statusFooter, options...)
 	if err != nil {
 		slog.Debug("feishu: build rich card marshal failed, fallback to basic card", "error", err)
@@ -9784,37 +9782,67 @@ func buildRichCard(status core.CardStatus, _ string, steps []core.ToolStep, mark
 		return string(b)
 	}
 
-	// Keep Card 2.0 visible when long tool/reasoning history would exceed the
-	// Feishu payload limit. Dropping to a body-only fallback is unsafe because
-	// Codex intermediate messages often live only in panels, leaving markdown
-	// empty and producing a blank white card on update.
-	for _, limit := range []struct {
-		perLane int
-		textLen int
-	}{
-		{perLane: 10, textLen: 180},
-		{perLane: 6, textLen: 120},
-		{perLane: 3, textLen: 80},
+	// First shorten text within the configured window, without losing rows.
+	// Only if that fails shrink the windows, preserving the newest failure.
+	// Error output gets a larger budget than ordinary details.
+	var display core.RichToolDisplayConfig
+	if options[0].richDisplay != nil {
+		display = *options[0].richDisplay
+	}
+	toolLimit, thinkingLimit := richDisplayLimit(display.ToolMaxSteps), richDisplayLimit(display.ThinkingMaxSteps)
+	for _, limit := range []struct{ tools, thinking, text, errorText int }{
+		{toolLimit, thinkingLimit, 180, 450},
+		{toolLimit, thinkingLimit, 80, 240},
+		{min(toolLimit, 10), min(thinkingLimit, 10), 80, 240},
+		{min(toolLimit, 6), min(thinkingLimit, 6), 80, 240},
+		{min(toolLimit, 3), min(thinkingLimit, 3), 80, 240},
+		{1, 1, 40, 80},
 	} {
-		compactSteps := compactRichStepsForCardSize(steps, limit.perLane, limit.textLen)
+		compactSteps := compactRichPanelSteps(steps, limit.tools, limit.thinking, limit.text, limit.errorText)
 		compact, err := buildRichCardJSONBytes(status, compactSteps, markdown, streaming, statusFooter, options...)
 		if err == nil && len(compact) <= maxRichCardJSONBytes {
 			slog.Debug("feishu: rich card exceeded size limit, compacted panels",
-				"original_size", len(b),
-				"compacted_size", len(compact),
-				"steps", len(steps),
-				"compacted_steps", len(compactSteps),
-			)
+				"original_size", len(b), "compacted_size", len(compact), "steps", len(steps), "compacted_steps", len(compactSteps))
 			return string(compact)
 		}
 	}
 
-	fallbackMarkdown := markdown
-	if strings.TrimSpace(fallbackMarkdown) == "" {
-		fallbackMarkdown = compactRichFallbackMarkdown(steps)
-	}
 	slog.Debug("feishu: rich card exceeds size limit, fallback to compact markdown card", "size", len(b))
-	return richCardFallback(fallbackMarkdown, status, options...)
+	return richCardActivityFallback(markdown, status, steps, options...)
+}
+
+// Preserve the answer and its summary/header, adding bounded activity text
+// only if it still fits. A body that itself exceeds the activity budget is
+// left to the existing body fallback; never truncate the answer here.
+func richCardActivityFallback(markdown string, status core.CardStatus, steps []core.ToolStep, options ...richCardOptions) string {
+	base := richCardFallback(markdown, status, options...)
+	if len(steps) == 0 || (len(options) > 0 && options[0].countsOnly) {
+		return base
+	}
+	for _, limit := range []int{3, 1, 0} {
+		activity := compactRichFallbackMarkdown(steps, limit, options...)
+		if activity == "" {
+			continue
+		}
+		var payload map[string]any
+		if json.Unmarshal([]byte(base), &payload) != nil {
+			return base
+		}
+		body, ok := payload["body"].(map[string]any)
+		if !ok {
+			return base
+		}
+		elements, ok := body["elements"].([]any)
+		if !ok {
+			return base
+		}
+		body["elements"] = append([]any{richPlaceholderElement(activity)}, elements...)
+		candidate, err := json.Marshal(payload)
+		if err == nil && len(candidate) <= maxRichCardJSONBytes {
+			return string(candidate)
+		}
+	}
+	return base
 }
 
 func richCardFallback(markdown string, status core.CardStatus, options ...richCardOptions) string {
@@ -9846,29 +9874,41 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 	panelMaps := make([]map[string]any, 0, 2)
 	if !countsOnly {
 		reasoningSteps, toolSteps := splitRichStepsByLane(steps)
+		system := core.Localizer(core.NewI18n(metadata.Lang).T)
+		var display core.RichToolDisplayConfig
+		reasoningTotal, toolTotal := len(reasoningSteps), len(toolSteps)
+		if len(options) > 0 {
+			if metadata.Lang == core.LangAuto && options[0].localizer != nil {
+				system = options[0].localizer
+			}
+			if options[0].richDisplay != nil {
+				display = *options[0].richDisplay
+			}
+			if options[0].panelTotals != nil {
+				reasoningTotal, toolTotal = options[0].panelTotals[0], options[0].panelTotals[1]
+			}
+		}
+		toolLang := system
+		if display.Language != "" && display.Language != "inherit" {
+			toolLang = core.NewI18n(core.NormalizeLanguageString(display.Language)).T
+		}
+		activityStreaming := streaming && status != core.CardStatusDone && status != core.CardStatusStopped && status != core.CardStatusError
+		thinkingText := richToolText(system, core.MsgRichToolThinking)
 		if len(reasoningSteps) > 0 {
 			panelMaps = append(panelMaps, buildRichPanel(
-				richLaneTitle("Reasoning", len(reasoningSteps)),
-				richPanelElements(reasoningSteps, "Thinking..."),
-			))
+				fmt.Sprintf(richToolText(system, core.MsgCardReasoningSteps), reasoningTotal),
+				richPanelDisplayElements(reasoningSteps, reasoningTotal, display.ThinkingMaxSteps, thinkingText, false, system, toolLang, streaming)))
 		}
 		if len(toolSteps) > 0 {
-			// Keep counting the same visible lane entries as before. Only its
-			// title is localized, using the turn language when available.
-			format := core.NewI18n(metadata.Lang).T(core.MsgCardExecutionSteps)
-			if metadata.Lang == core.LangAuto && len(options) > 0 && options[0].toolTitleFormat != "" {
-				format = options[0].toolTitleFormat
-			}
+			// Total calls and actual collected lane rows are distinct (e.g. coalesced
+			// checklists); hidden count describes omitted lane rows, not missing events.
+			titleTotal := max(toolTotal, metadata.ToolCalls)
 			panelMaps = append(panelMaps, buildRichPanel(
-				fmt.Sprintf(format, len(toolSteps)),
-				richPanelElements(toolSteps, "No tool steps"),
-			))
+				fmt.Sprintf(richToolText(system, core.MsgCardExecutionSteps), titleTotal),
+				richPanelDisplayElements(toolSteps, toolTotal, display.ToolMaxSteps, richToolText(system, core.MsgRichToolNoSteps), display.Style == "compact", system, toolLang, activityStreaming)))
 		}
-		// The engine only emits Thinking status in full mode when thinking
-		// messages are enabled. Do not invent a reasoning panel for ordinary
-		// answer streaming, hidden activity, or permission waits.
 		if len(panelMaps) == 0 && streaming && status == core.CardStatusThinking && strings.TrimSpace(markdown) == "" {
-			panelMaps = append(panelMaps, buildRichPanel("Reasoning", richPanelElements(nil, "Thinking...")))
+			panelMaps = append(panelMaps, buildRichPanel(richToolText(system, core.MsgCardReasoning), richPanelDisplayElements(nil, 0, display.ThinkingMaxSteps, thinkingText, false, system, toolLang, streaming)))
 		}
 	}
 
@@ -10032,37 +10072,27 @@ func richCardTextLine(markdown string) string {
 	return ""
 }
 
-func compactRichStepsForCardSize(steps []core.ToolStep, perLaneLimit, textLimit int) []core.ToolStep {
-	if len(steps) == 0 || perLaneLimit <= 0 {
-		return nil
+func compactRichPanelSteps(steps []core.ToolStep, toolLimit, thinkingLimit, textLimit, errorLimit int) []core.ToolStep {
+	reasoning, tools := splitRichStepsByLane(steps)
+	reasoning = selectRichPanelSteps(reasoning, thinkingLimit)
+	tools = selectRichPanelSteps(tools, toolLimit)
+	kept := make([]core.ToolStep, 0, len(reasoning)+len(tools))
+	for _, step := range reasoning {
+		kept = append(kept, compactRichStepText(step, textLimit, errorLimit))
 	}
-	kept := make([]core.ToolStep, 0, min(len(steps), perLaneLimit*2))
-	reasoning := 0
-	tools := 0
-	for i := len(steps) - 1; i >= 0; i-- {
-		step := steps[i]
-		if step.Kind == core.ToolStepKindThinking {
-			if reasoning >= perLaneLimit {
-				continue
-			}
-			reasoning++
-		} else {
-			if tools >= perLaneLimit {
-				continue
-			}
-			tools++
-		}
-		kept = append(kept, compactRichStepText(step, textLimit))
-	}
-	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
-		kept[i], kept[j] = kept[j], kept[i]
+	for _, step := range tools {
+		kept = append(kept, compactRichStepText(step, textLimit, errorLimit))
 	}
 	return kept
 }
 
-func compactRichStepText(step core.ToolStep, textLimit int) core.ToolStep {
+func compactRichStepText(step core.ToolStep, textLimit, errorLimit int) core.ToolStep {
 	step.Summary = compactRichText(step.Summary, textLimit)
-	step.Result = compactRichText(step.Result, textLimit)
+	if richToolOutcome(step, false) == "failed" {
+		step.Result = compactRichText(step.Result, errorLimit)
+	} else {
+		step.Result = compactRichText(step.Result, textLimit)
+	}
 	return step
 }
 
@@ -10077,14 +10107,63 @@ func compactRichText(s string, maxRunes int) string {
 	return string(rs[:maxRunes]) + "..."
 }
 
-func compactRichFallbackMarkdown(steps []core.ToolStep) string {
-	compactSteps := compactRichStepsForCardSize(steps, 3, 120)
-	if len(compactSteps) == 0 {
+func compactRichFallbackMarkdown(steps []core.ToolStep, limit int, options ...richCardOptions) string {
+	if len(steps) == 0 {
 		return ""
 	}
-	lines := []string{"Card content is large; showing recent activity:"}
+	system := core.Localizer(core.NewI18n(core.LangEnglish).T)
+	var display core.RichToolDisplayConfig
+	if len(options) > 0 {
+		opt := options[0]
+		if opt.metadata.Lang != core.LangAuto {
+			system = core.NewI18n(opt.metadata.Lang).T
+		} else if opt.localizer != nil {
+			system = opt.localizer
+		}
+		if opt.richDisplay != nil {
+			display = *opt.richDisplay
+		}
+	}
+	tool := system
+	if display.Language != "" && display.Language != "inherit" {
+		tool = core.NewI18n(core.NormalizeLanguageString(display.Language)).T
+	}
+	reasoning, tools := splitRichStepsByLane(steps)
+	compactSteps := compactRichPanelSteps(steps, min(limit, richDisplayLimit(display.ToolMaxSteps)), min(limit, richDisplayLimit(display.ThinkingMaxSteps)), 40, 80)
+	keptReasoning, keptTools := splitRichStepsByLane(compactSteps)
+	lines := []string{richToolText(system, core.MsgRichToolLargeCard)}
+	if len(reasoning) > 0 {
+		lines = append(lines, fmt.Sprintf(richToolText(system, core.MsgCardReasoningSteps), len(reasoning)))
+		if hidden := len(reasoning) - len(keptReasoning); hidden > 0 {
+			lines = append(lines, fmt.Sprintf(richToolText(system, core.MsgRichToolHidden), hidden))
+		}
+	}
+	if len(tools) > 0 {
+		total := len(tools)
+		if len(options) > 0 {
+			total = max(total, options[0].metadata.ToolCalls)
+		}
+		lines = append(lines, fmt.Sprintf(richToolText(system, core.MsgCardExecutionSteps), total))
+		if hidden := len(tools) - len(keptTools); hidden > 0 {
+			lines = append(lines, fmt.Sprintf(richToolText(system, core.MsgRichToolHidden), hidden))
+		}
+	}
 	for _, step := range compactSteps {
-		line := strings.TrimSpace(richStepRowContent(step))
+		line := step.Summary
+		if step.Kind != core.ToolStepKindThinking {
+			d := richToolDisplayForStep(step, system)
+			line = localizedRichToolTitle(d.Title, tool)
+			if richToolOutcome(step, false) == "failed" {
+				line = "✕ " + line
+			}
+			if d.Detail != "" && d.Detail != d.Title {
+				line += " - " + d.Detail
+			}
+			if step.Result != "" && (display.Style != "compact" || richToolOutcome(step, false) == "failed") {
+				line += " - " + sanitizeGenericToolText(step.Result)
+			}
+		}
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
@@ -10171,8 +10250,9 @@ func (p *Platform) BuildRichCardWithTemplateData(status core.CardStatus, title s
 	}
 	return buildRichCard(status, title, steps, markdown, streaming, statusFooter, richCardOptions{
 		streamingConfig: p.streamingConfig, cardTemplates: p.cardTemplates.Load(), metadata: data, avatarKey: p.botAvatarKey(), botName: p.botName(),
-		toolTitleFormat: p.localize(core.MsgCardExecutionSteps, "Tools (%d)"),
-		countsOnly:      countsOnly, thinkingEvents: data.ThinkingEvents, toolCalls: data.ToolCalls, titleSuffix: title,
+		richDisplay: p.richToolDisplay.Load(),
+		localizer:   func(key core.MsgKey) string { return p.localize(key, core.NewI18n(core.LangEnglish).T(key)) },
+		countsOnly:  countsOnly, thinkingEvents: data.ThinkingEvents, toolCalls: data.ToolCalls, titleSuffix: title,
 	})
 }
 

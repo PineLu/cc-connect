@@ -36,6 +36,21 @@ func globalSettingsEdits(u GlobalSettingsUpdate) []documentEdit {
 	if u.ToolMaxLen != nil {
 		add("display", "tool_max_len", *u.ToolMaxLen)
 	}
+	if u.ToolDisplayLanguage != nil {
+		add("display", "tool_display_language", *u.ToolDisplayLanguage)
+	}
+	if u.ToolDisplayStyle != nil {
+		add("display", "tool_display_style", *u.ToolDisplayStyle)
+	}
+	if u.ToolMaxSteps != nil {
+		add("display", "tool_max_steps", *u.ToolMaxSteps)
+	}
+	if u.ThinkingMaxSteps != nil {
+		add("display", "thinking_max_steps", *u.ThinkingMaxSteps)
+	}
+	if u.ToolResultMaxLen != nil {
+		add("display", "tool_result_max_len", *u.ToolResultMaxLen)
+	}
 	if u.StreamPreviewOn != nil {
 		add("stream_preview", "enabled", *u.StreamPreviewOn)
 	}

@@ -72,8 +72,23 @@ const (
 	ToolStepKindThinking ToolStepKind = "thinking"
 )
 
+// RichToolDisplayConfig controls only rich-card presentation.
+type RichToolDisplayConfig struct {
+	Language, Style                string
+	ToolMaxSteps, ThinkingMaxSteps int
+}
+type RichToolDisplaySetter interface{ SetRichToolDisplay(RichToolDisplayConfig) }
+
+// RichToolInputFormatter prepares bounded, sanitized display text before truncation.
+// The metadata is presentation-only and never used to identify a tool call.
+type RichToolInputFormatter interface {
+	PrepareRichToolInput(name, input string, maxLen int) (summary, title, icon string)
+}
+
 // ToolStep is one summarized progress row shown in rich progress cards.
 type ToolStep struct {
+	DisplayTitle  string
+	DisplayIcon   string
 	Kind          ToolStepKind // progress row kind; empty means tool for backward compatibility
 	Name          string       // tool name (e.g. "Bash", "Edit")
 	ToolCallID    string       // optional call identity
@@ -84,6 +99,8 @@ type ToolStep struct {
 	ExitCode      *int         // optional process exit code
 	Success       *bool        // optional success flag
 	Done          bool         // true once a tool result has been observed
+	StartedAt     time.Time
+	FinishedAt    time.Time
 }
 
 // RichCardSupporter is an optional interface for platforms that can build

@@ -1591,7 +1591,7 @@ func TestBuildRichCard_PanelsShowLatestTenSteps(t *testing.T) {
 			oldestHidden:  "reasoning-index-0",
 			windowStart:   "reasoning-index-5",
 			latestVisible: "reasoning-index-14",
-			hiddenSummary: "5 earlier steps hidden",
+			hiddenSummary: "5 steps hidden",
 		},
 		{
 			name:          "tools",
@@ -1600,7 +1600,7 @@ func TestBuildRichCard_PanelsShowLatestTenSteps(t *testing.T) {
 			windowStart:   "tool-command-5",
 			latestVisible: "tool-command-14",
 			resultVisible: "tool-result-14",
-			hiddenSummary: "5 earlier steps hidden",
+			hiddenSummary: "5 steps hidden",
 		},
 	} {
 		if panelContains(t, tt.panel, tt.oldestHidden) {
@@ -1681,6 +1681,40 @@ func TestBuildRichCard_ReasoningPlaceholderOnlyWhileThinking(t *testing.T) {
 	}
 }
 
+func TestBuildRichCard_OutlinedCollapsiblePanels(t *testing.T) {
+	steps := []core.ToolStep{
+		{Kind: core.ToolStepKindThinking, Summary: "Inspecting"},
+		{Kind: core.ToolStepKindTool, Name: "Bash", Summary: "pwd"},
+	}
+	for _, status := range []core.CardStatus{core.CardStatusThinking, core.CardStatusWorking, core.CardStatusDone} {
+		raw := buildRichCard(status, "", steps, "answer", status != core.CardStatusDone, "footer")
+		panels := collectCardPanels(t, raw)
+		if len(panels) != 2 {
+			t.Fatalf("expected both reasoning and tool panels, got %d", len(panels))
+		}
+		for _, panel := range panels {
+			if panel["expanded"] != false || panel["background_color"] != "bg-white" {
+				t.Fatalf("unexpected panel background or default expansion: %#v", panel)
+			}
+			border, _ := panel["border"].(map[string]any)
+			if border["color"] != "grey-300" || border["corner_radius"] != "8px" {
+				t.Fatalf("unexpected panel border: %#v", border)
+			}
+			header, _ := panel["header"].(map[string]any)
+			icon, _ := header["icon"].(map[string]any)
+			if header["icon_position"] != "right" || header["icon_expanded_angle"] != float64(-180) ||
+				icon["tag"] != "standard_icon" || icon["token"] != "down-small-ccm_outlined" ||
+				icon["color"] != "grey" || icon["size"] != "16px 16px" {
+				t.Fatalf("unexpected panel disclosure icon: %#v", header)
+			}
+		}
+		if cardPanelTitle(panels[0]) != "Reasoning (1)" || cardPanelTitle(panels[1]) != "Tools (1)" ||
+			!panelContains(t, panels[0], "Inspecting") || !panelContains(t, panels[1], "pwd") {
+			t.Fatalf("panel titles or contents changed: %#v", panels)
+		}
+	}
+}
+
 func TestBuildRichCard_LocalizedExecutionPanelTitle(t *testing.T) {
 	p := &Platform{}
 	p.SetLocalizer(core.NewI18n(core.LangChinese).T)
@@ -1692,7 +1726,7 @@ func TestBuildRichCard_LocalizedExecutionPanelTitle(t *testing.T) {
 	// no card templates are enabled.
 	raw := p.BuildRichCard(core.CardStatusWorking, "", steps, "answer", true, "")
 	panels := collectCardPanels(t, raw)
-	if len(panels) != 2 || cardPanelTitle(panels[0]) != "Reasoning (1)" || cardPanelTitle(panels[1]) != "执行过程 · 1 步" {
+	if len(panels) != 2 || cardPanelTitle(panels[0]) != "思考过程 · 1次" || cardPanelTitle(panels[1]) != "执行过程 · 1 步" {
 		t.Fatalf("unexpected localized panels: %#v", panels)
 	}
 	if !panelContains(t, panels[1], "pwd") {
@@ -1701,13 +1735,33 @@ func TestBuildRichCard_LocalizedExecutionPanelTitle(t *testing.T) {
 	// A turn's explicit language takes precedence over the live localizer.
 	raw = p.BuildRichCardWithTemplateData(core.CardStatusDone, "", append(steps, core.ToolStep{Kind: core.ToolStepKindTool, Name: "Read", Summary: "file"}), "answer", false, "", false, core.CardTemplateData{Lang: core.LangChinese})
 	panels = collectCardPanels(t, raw)
-	if len(panels) != 2 || cardPanelTitle(panels[1]) != "执行过程 · 2 步" {
+	if len(panels) != 2 || cardPanelTitle(panels[0]) != "思考过程 · 1次" || cardPanelTitle(panels[1]) != "执行过程 · 2 步" {
 		t.Fatalf("unexpected completed panel: %#v", panels)
 	}
 	raw = p.BuildRichCardWithTemplateData(core.CardStatusDone, "", steps, "answer", false, "", false, core.CardTemplateData{Lang: core.LangEnglish})
 	panels = collectCardPanels(t, raw)
-	if len(panels) != 2 || cardPanelTitle(panels[1]) != "Tools (1)" {
+	if len(panels) != 2 || cardPanelTitle(panels[0]) != "Reasoning (1)" || cardPanelTitle(panels[1]) != "Tools (1)" {
 		t.Fatalf("explicit English changed: %#v", panels)
+	}
+}
+
+func TestBuildRichCard_LocalizedReasoningPanelTitle(t *testing.T) {
+	p := &Platform{}
+	p.SetLocalizer(core.NewI18n(core.LangChinese).T)
+	steps := []core.ToolStep{
+		{Kind: core.ToolStepKindThinking, Summary: "first"},
+		{Kind: core.ToolStepKindThinking, Summary: "second"},
+		{Kind: core.ToolStepKindThinking, Summary: "third"},
+	}
+	raw := p.BuildRichCardWithTemplateData(core.CardStatusDone, "", steps, "answer", false, "", false, core.CardTemplateData{Lang: core.LangChinese, ThinkingEvents: 99})
+	panels := collectCardPanels(t, raw)
+	if len(panels) != 1 || cardPanelTitle(panels[0]) != "思考过程 · 3次" {
+		t.Fatalf("expected localized reasoning lane count, got %#v", panels)
+	}
+	raw = p.BuildRichCard(core.CardStatusThinking, "", nil, "", true, "")
+	panels = collectCardPanels(t, raw)
+	if len(panels) != 1 || cardPanelTitle(panels[0]) != "思考过程" {
+		t.Fatalf("expected localized initial reasoning placeholder, got %#v", panels)
 	}
 }
 
