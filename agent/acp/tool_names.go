@@ -4,9 +4,19 @@ import (
 	"encoding/json"
 	"regexp"
 	"strings"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
-const toolNameCacheMaxEntries = 1000
+const (
+	toolCallCacheMaxEntries    = 1000
+	toolCallCacheMaxInputBytes = 16 * 1024 // larger inputs are rendered only on arrival
+)
+
+type acpToolCallDisplay struct {
+	name     string
+	rawInput json.RawMessage
+}
 
 type toolCallKey struct {
 	sessionID  string
@@ -19,7 +29,7 @@ var acpToolIdentifier = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:-]{0,63}$`)
 
 func acpToolKindName(kind string) string {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "execute", "bash", "shell", "terminal":
+	case "execute", "bash", "shell", "terminal", "exec", "exec_command", "run_shell_command":
 		return "shell"
 	case "read", "edit", "delete", "move", "think", "fetch", "switch_mode":
 		return strings.ToLower(strings.TrimSpace(kind))
@@ -50,93 +60,141 @@ func acpToolName(kind, title string) string {
 	return "tool"
 }
 
-// ACP title is a display fallback, never an unbounded tool name.
-func acpToolDisplayInput(toolName, title string, raw json.RawMessage) string {
-	var params map[string]any
-	if json.Unmarshal(raw, &params) == nil {
-		for _, key := range []string{"command", "cmd", "script"} {
-			if command, ok := params[key].(string); ok && strings.TrimSpace(command) != "" {
-				// Put the executable action first so a short display limit
-				// does not show only a comment instead of the command.
-				if desc, ok := params["description"].(string); ok && strings.TrimSpace(desc) != "" {
-					return command + "\n# " + desc
-				}
-				return command
-			}
-		}
-		for _, key := range []string{"file_path", "path"} {
-			if path, ok := params[key].(string); ok && strings.TrimSpace(path) != "" {
-				return path
-			}
-		}
+// The protocol category remains authoritative for known operations. For
+// "other", use the programmatic name rather than guessing from the title.
+func acpReportedToolName(kind, name, title string) string {
+	if canonical := acpToolKindName(kind); canonical != "" {
+		return canonical
 	}
-	var plain string
-	if json.Unmarshal(raw, &plain) == nil && strings.TrimSpace(plain) != "" {
-		return plain
+	if name = strings.TrimSpace(name); acpToolIdentifier.MatchString(name) {
+		if canonical := acpToolKindName(name); canonical != "" {
+			return canonical
+		}
+		return name
+	}
+	return acpToolName(kind, title)
+}
+
+func acpToolDisplayInput(toolName, title string, raw json.RawMessage) (string, core.ToolInputKind) {
+	toolName = strings.ToLower(toolName)
+	var fields []string
+	inputKind := core.ToolInputDetail
+	switch toolName {
+	case "shell", "bash", "execute", "terminal", "exec", "exec_command", "run_shell_command":
+		fields, inputKind = []string{"command", "cmd", "script"}, core.ToolInputCommand
+	case "read", "read_file", "write", "write_file", "edit", "edit_file", "delete", "move":
+		fields = []string{"file_path", "path", "filePath"}
+	case "task", "agent", "delegate", "delegate_task", "spawn", "spawn_agent", "wait_agent", "close_agent", "send_input", "resume_agent":
+		fields = []string{"title", "description", "task", "prompt"}
+	case "search", "lookup":
+		fields = []string{"query", "pattern"}
+	case "fetch":
+		fields = []string{"url"}
+	}
+	if len(fields) > 0 {
+		var params map[string]json.RawMessage
+		if json.Unmarshal(raw, &params) == nil {
+			if value := acpFirstString(params, fields); value != "" {
+				return value, inputKind
+			}
+			// Common one-level wrappers only. Do not search arbitrary objects
+			// for text or render unknown raw inputs into a group chat.
+			for _, key := range []string{"input", "arguments", "params"} {
+				var nested map[string]json.RawMessage
+				if json.Unmarshal(params[key], &nested) == nil {
+					if value := acpFirstString(nested, fields); value != "" {
+						return value, inputKind
+					}
+				}
+			}
+		}
+		var plain string
+		if json.Unmarshal(raw, &plain) == nil && strings.TrimSpace(plain) != "" {
+			return strings.TrimSpace(plain), inputKind
+		}
 	}
 	title = strings.TrimSpace(title)
 	if title != "" && !strings.EqualFold(title, toolName) {
 		alias := acpToolName("", title)
-		kindAlias := acpToolKindName(title)
-		if (alias == "tool" || !strings.EqualFold(alias, toolName)) && !strings.EqualFold(kindAlias, toolName) {
-			return title
+		if (alias == "tool" || !strings.EqualFold(alias, toolName)) && !strings.EqualFold(acpToolKindName(title), toolName) {
+			return title, core.ToolInputDescription
 		}
 	}
-	return summarizeACPToolInput(toolName, raw)
+	return "", core.ToolInputDescription
 }
 
-// resolveToolCallName keeps a stable normalized category across partial updates.
-// A later explicit kind can refine a call initially missing its category.
-func (s *acpSession) resolveToolCallName(params json.RawMessage) string {
+func acpFirstString(params map[string]json.RawMessage, keys []string) string {
+	for _, key := range keys {
+		var value string
+		if json.Unmarshal(params[key], &value) == nil && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+// resolveToolCallDisplay keeps the display inputs for partial updates scoped
+// by both session and call. Omitted/null input leaves the prior value intact.
+func (s *acpSession) resolveToolCallDisplay(params json.RawMessage) acpToolCallDisplay {
 	var wrap struct {
 		SessionID string `json:"sessionId"`
 		Update    struct {
-			Type       string `json:"sessionUpdate"`
-			ToolCallID string `json:"toolCallId"`
-			Title      string `json:"title"`
-			Kind       string `json:"kind"`
-			Status     string `json:"status"`
+			Type       string          `json:"sessionUpdate"`
+			ToolCallID string          `json:"toolCallId"`
+			Title      string          `json:"title"`
+			Name       string          `json:"name"`
+			Kind       string          `json:"kind"`
+			Status     string          `json:"status"`
+			RawInput   json.RawMessage `json:"rawInput"`
 		} `json:"update"`
 	}
 	if json.Unmarshal(params, &wrap) != nil {
-		return ""
+		return acpToolCallDisplay{}
 	}
 	u := wrap.Update
 	if (u.Type != "tool_call" && u.Type != "tool_call_update") || u.ToolCallID == "" {
-		return ""
+		return acpToolCallDisplay{}
 	}
 	if wrap.SessionID == "" {
 		wrap.SessionID = s.currentACPSessionID()
 	}
 	key := toolCallKey{wrap.SessionID, u.ToolCallID}
-	s.toolNameMu.Lock()
-	defer s.toolNameMu.Unlock()
-	name := acpToolKindName(u.Kind)
-	if name == "" {
-		name = s.toolNameByID[key]
+	s.toolDisplayMu.Lock()
+	defer s.toolDisplayMu.Unlock()
+	call := s.toolDisplayByID[key]
+	if canonical := acpToolKindName(u.Kind); canonical != "" {
+		call.name = canonical
+	} else if acpToolIdentifier.MatchString(strings.TrimSpace(u.Name)) && acpToolKindName(call.name) == "" {
+		call.name = acpReportedToolName(u.Kind, u.Name, u.Title)
+	} else if (call.name == "" || call.name == "tool") && (u.Title != "" || u.Kind != "") {
+		call.name = acpToolName(u.Kind, u.Title)
 	}
-	if name == "" || name == "tool" {
-		if u.Title != "" || u.Kind != "" {
-			name = acpToolName(u.Kind, u.Title)
-		}
+	if len(u.RawInput) > 0 && string(u.RawInput) != "null" {
+		call.rawInput = u.RawInput
 	}
 	status := strings.ToLower(strings.TrimSpace(u.Status))
 	if status == "completed" || status == "failed" {
-		delete(s.toolNameByID, key)
-	} else if name != "" {
-		if s.toolNameByID == nil {
-			s.toolNameByID = make(map[toolCallKey]string)
-		}
-		// Bound incomplete calls too, in case the agent never sends a terminal update.
-		if _, exists := s.toolNameByID[key]; !exists && len(s.toolNameByID) >= toolNameCacheMaxEntries {
-			for k := range s.toolNameByID {
-				delete(s.toolNameByID, k)
-				if len(s.toolNameByID) <= toolNameCacheMaxEntries/2 {
-					break
-				}
+		delete(s.toolDisplayByID, key)
+		return call
+	}
+	if call.name == "" && len(call.rawInput) == 0 {
+		return call
+	}
+	if s.toolDisplayByID == nil {
+		s.toolDisplayByID = make(map[toolCallKey]acpToolCallDisplay)
+	}
+	if _, exists := s.toolDisplayByID[key]; !exists && len(s.toolDisplayByID) >= toolCallCacheMaxEntries {
+		for k := range s.toolDisplayByID {
+			delete(s.toolDisplayByID, k)
+			if len(s.toolDisplayByID) <= toolCallCacheMaxEntries/2 {
+				break
 			}
 		}
-		s.toolNameByID[key] = name
 	}
-	return name
+	cached := call
+	if len(cached.rawInput) > toolCallCacheMaxInputBytes {
+		cached.rawInput = nil
+	}
+	s.toolDisplayByID[key] = cached
+	return call
 }

@@ -8083,7 +8083,16 @@ channelClosed:
 	}
 }
 
-func richToolInput(step *ToolStep, input string, maxLen int, formatter RichToolInputFormatter) {
+func richToolInput(step *ToolStep, input string, kind ToolInputKind, maxLen int, formatter RichToolInputFormatter) {
+	step.InputKind = kind
+	if kind != ToolInputUnspecified {
+		if semantic, ok := formatter.(RichToolSemanticInputFormatter); ok {
+			step.Summary, step.DisplayTitle, step.DisplayIcon = semantic.PrepareRichToolSemanticInput(step.Name, input, kind, maxLen)
+		} else {
+			step.Summary = truncateIf(strings.TrimSpace(input), maxLen)
+		}
+		return
+	}
 	input = strings.TrimSpace(formatToolInput(step.Name, input))
 	if formatter != nil {
 		step.Summary, step.DisplayTitle, step.DisplayIcon = formatter.PrepareRichToolInput(step.Name, input, maxLen)
@@ -8108,7 +8117,7 @@ func appendRichToolUse(steps []ToolStep, event Event, maxLen int, formatter Rich
 	if step.Done {
 		step.ExitCode, step.Success = event.ToolExitCode, event.ToolSuccess
 	}
-	richToolInput(&step, event.ToolInput, maxLen, formatter)
+	richToolInput(&step, event.ToolInput, event.ToolInputKind, maxLen, formatter)
 	if !step.Done && event.ToolStatus != "pending" {
 		step.StartedAt = event.ToolObservedAt
 	}
@@ -8169,7 +8178,7 @@ func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen in
 			return steps
 		}
 		step := ToolStep{Kind: ToolStepKindTool, Name: toolName, ToolCallID: event.ToolCallID, ToolSessionID: event.SessionID}
-		richToolInput(&step, event.ToolInput, maxLen, formatter)
+		richToolInput(&step, event.ToolInput, event.ToolInputKind, maxLen, formatter)
 		steps = append(steps, step)
 		idx = len(steps) - 1
 	}
@@ -8180,8 +8189,11 @@ func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen in
 	if step.Kind == "" {
 		step.Kind = ToolStepKindTool
 	}
-	if strings.TrimSpace(event.ToolInput) != "" && (event.ToolCallID != "" || step.Summary == "") {
-		richToolInput(step, event.ToolInput, maxLen, formatter)
+	// Same-call updates may change the title without changing the original
+	// input. A description must not overwrite a previously reported command.
+	if strings.TrimSpace(event.ToolInput) != "" && event.ToolInputKind >= step.InputKind &&
+		(event.ToolCallID != "" || step.Summary == "") {
+		richToolInput(step, event.ToolInput, event.ToolInputKind, maxLen, formatter)
 	}
 	// A pending call becomes observable running at its first in-progress update.
 	if !step.Done && step.StartedAt.IsZero() && event.ToolStatus == "in_progress" {

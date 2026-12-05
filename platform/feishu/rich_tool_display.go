@@ -77,6 +77,36 @@ func (p *Platform) PrepareRichToolInput(name, input string, maxLen int) (summary
 	return summary, display.Title, display.IconToken
 }
 
+// PrepareRichToolSemanticInput displays an adapter-normalized value without
+// reparsing shell quotes, embedded JSON, or a human-readable ACP title.
+func (p *Platform) PrepareRichToolSemanticInput(name, input string, kind core.ToolInputKind, maxLen int) (summary, title, icon string) {
+	display := buildToolDisplayLocalized(name, "", nil)
+	localize := func(key core.MsgKey) string { return p.localize(key, core.NewI18n(core.LangEnglish).T(key)) }
+	summary = sanitizeGenericToolText(input)
+	if kind == core.ToolInputCommand {
+		if line, _, _ := strings.Cut(summary, "\n"); line != summary {
+			summary = strings.TrimSpace(line) + "…"
+		}
+		if display.Title == "Run command" {
+			if classified, classifiedIcon, ok := classifyCommandToolDetail(summary); ok {
+				display.Title, display.IconToken = classified, classifiedIcon
+			}
+		}
+	} else if kind == core.ToolInputDetail {
+		if desc := resolveToolDescriptor(name); desc != nil {
+			summary = sanitizeToolDetail(desc.Sanitizer, summary)
+		}
+		if display.Title == "Read" && isSkillPathValue(summary) {
+			display.Title = "Skill Read"
+		}
+	}
+	summary = truncateToolDetail(summary, localize)
+	if maxLen > 0 && utf8.RuneCountInString(summary) > maxLen {
+		summary = string([]rune(summary)[:maxLen]) + "..."
+	}
+	return summary, display.Title, display.IconToken
+}
+
 func richToolDisplayForStep(step core.ToolStep, localize core.Localizer) toolDisplay {
 	if step.DisplayTitle != "" {
 		return toolDisplay{Title: step.DisplayTitle, IconToken: step.DisplayIcon, Detail: step.Summary}

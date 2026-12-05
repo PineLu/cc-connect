@@ -8497,7 +8497,7 @@ var toolDescriptors = []toolDescriptor{
 		SummaryPatterns: []*regexp.Regexp{regexp.MustCompile(`(?i)^(?:open|browse|visit|navigate\s+to)\s+(.+)$`)},
 	},
 	{
-		Aliases:         []string{"agent", "task", "spawn", "spawn_agent", "wait_agent", "close_agent", "send_input", "resume_agent"},
+		Aliases:         []string{"agent", "task", "delegate", "delegate_task", "spawn", "spawn_agent", "wait_agent", "close_agent", "send_input", "resume_agent"},
 		IconToken:       "robot_outlined",
 		Title:           "Run sub-agent",
 		Sanitizer:       toolSanitizerGeneric,

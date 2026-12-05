@@ -236,3 +236,23 @@ func TestRichToolDisplayMissingTurnStartKeepsDuration(t *testing.T) {
 		}
 	}
 }
+
+func TestRichToolSemanticInputDoesNotReparseACPText(t *testing.T) {
+	p := &Platform{}
+	for _, tc := range []struct {
+		name, input, summary, title string
+		kind                        core.ToolInputKind
+	}{
+		{"shell", "cat <<'EOF'\nbody\nEOF", "cat <<'EOF'…", "Inspect files", core.ToolInputCommand},
+		{"shell", `echo "=== check ==="`, `echo "=== check ==="`, "Run command", core.ToolInputCommand},
+		{"shell", `GIT_TOKEN="fixture" git status`, "GIT_TOKEN=[redacted] git status", "Run command", core.ToolInputCommand},
+		{"shell", "git status", "git status", "Run command", core.ToolInputDescription},
+		{"delegate_task", "Review 'settings.yaml'", "Review 'settings.yaml'", "Run sub-agent", core.ToolInputDetail},
+		{"task", "", "", "Run sub-agent", core.ToolInputDescription},
+	} {
+		summary, title, _ := p.PrepareRichToolSemanticInput(tc.name, tc.input, tc.kind, 100)
+		if summary != tc.summary || title != tc.title {
+			t.Errorf("%s: got %q (%s), want %q (%s)", tc.input, summary, title, tc.summary, tc.title)
+		}
+	}
+}

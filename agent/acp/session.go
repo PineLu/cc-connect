@@ -56,10 +56,10 @@ type acpSession struct {
 	permMu   sync.Mutex
 	permByID map[string]permState
 
-	toolInputMu   sync.Mutex
-	toolInputByID map[string]string // toolCallId -> summarized tool input
-	toolNameMu    sync.Mutex
-	toolNameByID  map[toolCallKey]string
+	toolInputMu     sync.Mutex
+	toolInputByID   map[string]string // toolCallId -> summarized tool input
+	toolDisplayMu   sync.Mutex
+	toolDisplayByID map[toolCallKey]acpToolCallDisplay
 
 	// modesMu guards availableModes and currentMode. Both fields are
 	// populated on handshake (session/new or session/load response) and
@@ -865,7 +865,7 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 		return
 	}
 	s.cacheToolCallInput(params)
-	toolName := s.resolveToolCallName(params)
+	toolDisplay := s.resolveToolCallDisplay(params)
 	s.maybeAbsorbCurrentModeUpdate(params)
 	s.maybeAbsorbModelUpdate(params)
 	s.maybeAbsorbAvailableCommands(params)
@@ -882,7 +882,7 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 		return
 	}
 	hasVisible := false
-	for _, ev := range mapSessionUpdate(sid, params, toolName) {
+	for _, ev := range mapSessionUpdate(sid, params, toolDisplay.name, toolDisplay.rawInput) {
 		if ev.Type == core.EventText && ev.Content != "" {
 			hasVisible = true
 		}

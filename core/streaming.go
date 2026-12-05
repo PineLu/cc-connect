@@ -85,6 +85,12 @@ type RichToolInputFormatter interface {
 	PrepareRichToolInput(name, input string, maxLen int) (summary, title, icon string)
 }
 
+// RichToolSemanticInputFormatter renders a value already extracted by an
+// adapter. It must not reinterpret literal commands or descriptions.
+type RichToolSemanticInputFormatter interface {
+	PrepareRichToolSemanticInput(name, input string, kind ToolInputKind, maxLen int) (summary, title, icon string)
+}
+
 // ToolStep is one summarized progress row shown in rich progress cards.
 type ToolStep struct {
 	DisplayTitle  string
@@ -94,11 +100,12 @@ type ToolStep struct {
 	ToolCallID    string       // optional call identity
 	ToolSessionID string       // session scope for ToolCallID
 	Summary       string       // human-readable summary shown in the card
-	Result        string       // optional tool output/result summary
-	Status        string       // optional tool status (e.g. completed/failed)
-	ExitCode      *int         // optional process exit code
-	Success       *bool        // optional success flag
-	Done          bool         // true once a tool result has been observed
+	InputKind     ToolInputKind
+	Result        string // optional tool output/result summary
+	Status        string // optional tool status (e.g. completed/failed)
+	ExitCode      *int   // optional process exit code
+	Success       *bool  // optional success flag
+	Done          bool   // true once a tool result has been observed
 	StartedAt     time.Time
 	FinishedAt    time.Time
 }

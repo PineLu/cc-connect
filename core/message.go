@@ -505,6 +505,16 @@ type UserQuestionOption struct {
 	Description string `json:"description"`
 }
 
+// ToolInputKind records the source of an adapter-normalized display value.
+type ToolInputKind uint8
+
+const (
+	ToolInputUnspecified ToolInputKind = iota
+	ToolInputDescription
+	ToolInputDetail
+	ToolInputCommand
+)
+
 // Event represents a single piece of agent output streamed back to the engine.
 type Event struct {
 	Type                     EventType
@@ -512,6 +522,7 @@ type Event struct {
 	ToolName                 string         // populated for EventToolUse, EventPermissionRequest
 	ToolCallID               string         // optional protocol call identity (scoped to SessionID)
 	ToolInput                string         // human-readable summary of tool input
+	ToolInputKind            ToolInputKind  // optional display provenance; independent of permission input
 	ToolInputRaw             map[string]any // raw tool input (for EventPermissionRequest, used in allow response)
 	ToolResult               string         // populated for EventToolResult
 	ToolStatus               string         // optional status for EventToolResult (e.g. completed/failed)
