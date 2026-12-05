@@ -1272,9 +1272,16 @@ func (cs *claudeSession) handleUser(raw map[string]any) {
 			if sessionID == "" {
 				sessionID = cs.CurrentSessionID()
 			}
+			var candidateReceipts []string
+			var candidateOverflow bool
+			if callID != "" && !isError && (hasOutcome || !hasErrorField) {
+				candidateReceipts, result, candidateOverflow = core.ExtractKnowledgeCandidateReceipts(result)
+			}
 			evt := core.Event{
 				Type: core.EventToolResult, ToolCallID: callID, SessionID: sessionID, ToolFinished: true,
-				ToolResult: truncateToolResult(strings.TrimSpace(result), cs.toolResultMaxLen),
+				KnowledgeCandidateReceipts: candidateReceipts,
+				KnowledgeCandidateOverflow: candidateOverflow,
+				ToolResult:                 truncateToolResult(strings.TrimSpace(result), cs.toolResultMaxLen),
 			}
 			// Claude tool_result defines is_error as optional (default false).
 			// An omitted flag on an identified result indicates success, while

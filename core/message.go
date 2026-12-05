@@ -517,31 +517,33 @@ const (
 
 // Event represents a single piece of agent output streamed back to the engine.
 type Event struct {
-	Type                     EventType
-	Content                  string
-	ToolName                 string         // populated for EventToolUse, EventPermissionRequest
-	ToolCallID               string         // optional protocol call identity (scoped to SessionID)
-	ToolInput                string         // human-readable summary of tool input
-	ToolInputKind            ToolInputKind  // optional display provenance; independent of permission input
-	ToolInputRaw             map[string]any // raw tool input (for EventPermissionRequest, used in allow response)
-	ToolResult               string         // populated for EventToolResult
-	ToolStatus               string         // optional status for EventToolResult (e.g. completed/failed)
-	ToolExitCode             *int           // optional exit code for EventToolResult
-	ToolSuccess              *bool          // optional success flag for EventToolResult
-	ToolFinished             bool           // adapter confirms terminal tool result, even if outcome is unknown
-	ToolObservedAt           time.Time      // local receipt time for tool events
-	SessionID                string         // agent-managed session ID for conversation continuity
-	RequestID                string         // unique request ID for EventPermissionRequest
-	Questions                []UserQuestion // populated when ToolName == "AskUserQuestion"
-	Done                     bool
-	Error                    error
-	InputTokens              int // token usage from agent result events
-	OutputTokens             int
-	CacheCreationInputTokens int            // cache-write tokens (new content written to cache)
-	CacheReadInputTokens     int            // cache-read tokens (prior context retrieved from cache)
-	Metadata                 map[string]any // optional metadata from agent (e.g. compaction_continue)
-	Synthetic                bool           // true if this is a synthetic/generated message (not from real user)
-	ModelSwitch              *ModelSwitch   // populated for EventModelSwitch
+	Type                       EventType
+	Content                    string
+	ToolName                   string         // populated for EventToolUse, EventPermissionRequest
+	ToolCallID                 string         // optional protocol call identity (scoped to SessionID)
+	ToolInput                  string         // human-readable summary of tool input
+	ToolInputKind              ToolInputKind  // optional display provenance; independent of permission input
+	ToolInputRaw               map[string]any // raw tool input (for EventPermissionRequest, used in allow response)
+	ToolResult                 string         // populated for EventToolResult
+	KnowledgeCandidateReceipts []string       // candidate IDs from untruncated structured tool output
+	KnowledgeCandidateOverflow bool           // an incomplete batch can never be approved
+	ToolStatus                 string         // optional status for EventToolResult (e.g. completed/failed)
+	ToolExitCode               *int           // optional exit code for EventToolResult
+	ToolSuccess                *bool          // optional success flag for EventToolResult
+	ToolFinished               bool           // adapter confirms terminal tool result, even if outcome is unknown
+	ToolObservedAt             time.Time      // local receipt time for tool events
+	SessionID                  string         // agent-managed session ID for conversation continuity
+	RequestID                  string         // unique request ID for EventPermissionRequest
+	Questions                  []UserQuestion // populated when ToolName == "AskUserQuestion"
+	Done                       bool
+	Error                      error
+	InputTokens                int // token usage from agent result events
+	OutputTokens               int
+	CacheCreationInputTokens   int            // cache-write tokens (new content written to cache)
+	CacheReadInputTokens       int            // cache-read tokens (prior context retrieved from cache)
+	Metadata                   map[string]any // optional metadata from agent (e.g. compaction_continue)
+	Synthetic                  bool           // true if this is a synthetic/generated message (not from real user)
+	ModelSwitch                *ModelSwitch   // populated for EventModelSwitch
 }
 
 // HistoryEntry is one turn in a conversation.

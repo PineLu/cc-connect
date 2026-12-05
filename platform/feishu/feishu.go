@@ -135,6 +135,7 @@ type replyContext struct {
 	bootstrapThread  bool
 	receiptEmoji     string // persistent reaction owned by the accepted-message callback
 	receiptMessageID string
+	requesterOpenID  string // actual sender from verified inbound event, not the session key
 	templateData     *core.CardTemplateData
 	// receiveIDType selects which Feishu ID space chatID belongs to:
 	// "" or "chat_id" (default), "open_id", "union_id".
@@ -220,6 +221,7 @@ func (p *Platform) IsRetryableSendError(err error) bool {
 }
 
 type Platform struct {
+	knowledgeApproval          *knowledgeApprovalService
 	mu                         sync.RWMutex
 	localizer                  atomic.Pointer[core.Localizer]
 	askqLiveCheck              atomic.Pointer[core.AskQuestionLiveCheck]
@@ -688,6 +690,10 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 			domain = v
 		}
 	}
+	approval, err := newKnowledgeApprovalService(opts)
+	if err != nil {
+		return nil, err
+	}
 	reactionEmoji, _ := opts["reaction_emoji"].(string)
 	if reactionEmoji == "" {
 		reactionEmoji = "OnIt"
@@ -895,6 +901,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	dataDir, _ := opts["cc_data_dir"].(string)
 	base := &Platform{
 		avatar:                     botAvatarLifecycle{dataDir: dataDir},
+		knowledgeApproval:          approval,
 		platformName:               name,
 		domain:                     domain,
 		appID:                      appID,
@@ -1394,6 +1401,9 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 	}
 	if chatID == "" {
 		chatID = userID
+	}
+	if strings.HasPrefix(actionVal, "kb-approval:") {
+		return p.handleKnowledgeApproval(actionVal, chatID, messageID, userID), nil
 	}
 	// Delete-mode actions carry state for the card's specific session. Do
 	// not guess the owner from the clicker if a legacy/form callback lacks
@@ -2881,6 +2891,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		return
 	}
 
+	rctx.requesterOpenID = userID
 	// Resolve user and chat names asynchronously so SDK dispatcher is not blocked.
 	userName := ""
 	if userID != "" {
@@ -7666,6 +7677,9 @@ func (p *Platform) createCardEntity(ctx context.Context, cardJSON string) (strin
 // via the inline-card-JSON fallback path; engine should fall back to full-card
 // Patch).
 func (p *Platform) StreamRichCardText(ctx context.Context, previewHandle any, fullText string) error {
+	if p.knowledgeApproval != nil {
+		fullText = stripKnowledgeMarkerPreview(fullText)
+	}
 	h, ok := previewHandle.(*feishuPreviewHandle)
 	if !ok {
 		return fmt.Errorf("%s: StreamRichCardText: invalid preview handle type %T", p.tag(), previewHandle)
@@ -10340,6 +10354,9 @@ func (p *Platform) BuildRichCardCounts(status core.CardStatus, title string, thi
 }
 
 func (p *Platform) BuildRichCardWithTemplateData(status core.CardStatus, title string, steps []core.ToolStep, markdown string, streaming bool, statusFooter string, countsOnly bool, data core.CardTemplateData) string {
+	if p.knowledgeApproval != nil {
+		markdown = stripKnowledgeMarkerPreview(markdown)
+	}
 	if countsOnly {
 		steps = nil
 	}

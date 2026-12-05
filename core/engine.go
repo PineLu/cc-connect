@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -6120,6 +6121,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	waitStart := time.Now()
 	firstEventLogged := false
 	var toolSteps []ToolStep
+	var inlineCandidates []string
+	var inlineCandidateOverflow bool
 	var lastRichCardUpdate time.Time
 	var lastRichCardLen int
 	var cardMessageID any
@@ -6848,6 +6851,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventToolResult:
+			inlineCandidateOverflow = inlineCandidateOverflow || event.KnowledgeCandidateOverflow
+			for _, id := range event.KnowledgeCandidateReceipts {
+				if slices.Contains(inlineCandidates, id) {
+					continue
+				}
+				if len(inlineCandidates) == MaxKnowledgeCandidatesPerTurn {
+					inlineCandidateOverflow = true
+					break
+				}
+				inlineCandidates = append(inlineCandidates, id)
+			}
 			if countsOnly {
 				// Results are not additional calls, and their contents must not
 				// enter a counts-only card.
@@ -7328,6 +7342,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 			}
 
+			var afterDelivery func(context.Context)
+			if preparer, ok := p.(FinalReplyFollowupPreparer); ok {
+				fullResponse, afterDelivery = preparer.PrepareFinalReplyFollowup(replyCtx, fullResponse, turnStart)
+			}
+
 			// Strip any agent-self-reported "[ctx: ~XX%]" marker so it does not
 			// leak into the delivered text. The on-screen ctx indicator is now
 			// rendered exclusively in the reply footer.
@@ -7645,6 +7664,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				} else if legacyStatusFooter != "" {
 					richStatusFooter = formatElapsed(time.Since(turnStart), false, e.i18n.currentLang()) + "\n" + legacyStatusFooter
 				}
+				var inlineApprovalTarget any
+				inlineApproval, supportsInline := p.(InlineKnowledgeApproval)
+				wantInline := supportsInline && len(inlineCandidates) != 0 && !inlineCandidateOverflow && len(parts) == 1
 				finalBody := resolveRichCardMarkdown(parts[0], true)
 				finalCard := renderRichCard(p, CardStatusDone, "", toolSteps, finalBody, false, richStatusFooter, countsOnly)
 				if cardMessageID != nil {
@@ -7667,15 +7689,30 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 								return
 							}
 						} else {
+							inlineApprovalTarget = cardMessageID
 							slog.Info("rich card: final update succeeded", "platform", p.Name(),
 								"mode", e.display.RichActivityMode, "tools", toolCount, "thinking_events", thinkingEvents)
 						}
 					}
 				} else {
-					if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
+					handled := false
+					var err error
+					if wantInline {
+						inlineApprovalTarget, handled, err = inlineApproval.SendCandidateAnchor(e.ctx, replyCtx, finalCard)
+					}
+					if !handled {
+						err = p.Send(e.ctx, replyCtx, finalCard)
+					}
+					if err != nil {
 						slog.Error("failed to send rich card reply", "error", err)
 						return
 					}
+				}
+				if len(inlineCandidates) != 0 || inlineCandidateOverflow {
+					slog.Info("knowledge approval: final reply evaluated", "candidate_count", len(inlineCandidates), "overflow", inlineCandidateOverflow, "eligible", wantInline, "has_anchor", inlineApprovalTarget != nil)
+				}
+				if wantInline && inlineApprovalTarget != nil {
+					go inlineApproval.AttachInlineKnowledgeApproval(e.ctx, replyCtx, inlineApprovalTarget, finalCard, slices.Clone(inlineCandidates), turnStart)
 				}
 				for _, overflow := range parts[1:] {
 					overflowBody := resolveRichCardMarkdown(overflow, true)
@@ -7721,6 +7758,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						return
 					}
 				}
+			}
+
+			if !isSilent && afterDelivery != nil && len(inlineCandidates) == 0 && !inlineCandidateOverflow {
+				go afterDelivery(e.ctx)
 			}
 
 			if elapsed := time.Since(replyStart); elapsed >= slowPlatformSend {
@@ -7866,6 +7907,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// content. Same risk for partialText/toolSteps leaking across turns.
 				cardMessageID = nil
 				toolSteps = nil
+				inlineCandidates, inlineCandidateOverflow = nil, false
 				partialText = ""
 				richSegmentStart = 0
 				lastRichCardUpdate = time.Time{}
