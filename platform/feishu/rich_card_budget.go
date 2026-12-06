@@ -242,6 +242,20 @@ func reducedRichCard(raw string, keepCounts bool) (string, bool) {
 // Retry the same original card, not the already-reduced version, so each
 // fallback is deterministic. The caller owns message identity and sequence.
 func retryReducedRichCard(raw string, err error, update func(string) error) (string, error) {
+	if richCardCapacityRejected(err) {
+		if card, elements, ok := decodeRichCard([]byte(raw)); ok {
+			if unfolded, changed := unfoldRichReplyProcess(elements); changed {
+				card["body"].(map[string]any)["elements"] = unfolded
+				if b, marshalErr := json.Marshal(card); marshalErr == nil {
+					raw = string(b)
+					err = update(raw)
+					if err == nil {
+						return raw, nil
+					}
+				}
+			}
+		}
+	}
 	for _, keepCounts := range []bool{true, false} {
 		if !richCardCapacityRejected(err) {
 			break
@@ -266,6 +280,7 @@ func richCardPlainText(raw string) (string, bool) {
 	if _, ok := richCardMainText(elements); !ok {
 		return "", false
 	}
+	elements, _ = unfoldRichReplyProcess(elements)
 	var lines []string
 	header, _ := card["header"].(map[string]any)
 	title, _ := header["title"].(map[string]any)

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Feishu/Lark**: Add opt-in `fold_reply_process` for completed rich cards. Put verified pre-tool progress notes in a collapsed panel below the final answer, preserve streamed text and history, and restore the full body when the split is uncertain or exceeds card capacity. Supports per-project overrides and explicit reload.
+
 - **Feishu rich-card capacity (fork, 2026-12-05)**: two-column compact tool rows with dot-separated timing/outcome; enforce both serialized byte and conservative recursive element budgets for all rich activity layouts, prioritize the answer, preserve counts/footer, split oversized answers, and retry explicit capacity rejections with reduced activity before text fallback.
 - **Feishu Rich Card (fork, 2026-12-04)**: unify outlined tool/reasoning panels and localize titles, 33 tool display labels and activity prompts; default compact tool rows show observed start time, elapsed time, and explicit outcome, with failure-only result details. Add global/project `tool_display_language`, `tool_display_style`, `tool_max_steps`, `thinking_max_steps`, and `tool_result_max_len` with explicit reload and legacy layout fallback. Preserve original counts across panel compaction and existing body/header/footer behavior. Associate Claude tool results by call ID, preserve ACP identity and reject provisional success/exit data while a call is pending or running. Preserve the most recent confirmed failure across configured windows and byte-budget compaction, shorten text before dropping rows, and keep total/hidden counts accurate. See `docs/plans/2026-12-04-feishu-rich-card-tool-display.md` for validation and pending live acceptance.
 

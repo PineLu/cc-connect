@@ -1,0 +1,87 @@
+package feishu
+
+import (
+	"errors"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/chenhg5/cc-connect/core"
+)
+
+func TestFoldRichReplyProcessAndCapacityFallback(t *testing.T) {
+	const progress = "Checking the source.\n\n"
+	const final = "**Conclusion:** confirmed."
+	p := &Platform{}
+	raw := buildRichCard(core.CardStatusDone, "", nil, progress+final, false, "original footer")
+	folded := p.FoldRichReplyProcess(raw, progress, final)
+	if folded == raw {
+		t.Fatal("valid prose was not folded")
+	}
+	_, elements, ok := decodeRichCard([]byte(folded))
+	if !ok {
+		t.Fatal("invalid folded card")
+	}
+	main, _ := richCardMainText(elements)
+	if main["content"] != final || !strings.Contains(folded, "original footer") {
+		t.Fatal("body or footer changed")
+	}
+	for i, elem := range elements {
+		node, _ := elem.(map[string]any)
+		if node["element_id"] == richCardMainTextElementID {
+			if i+1 >= len(elements) {
+				t.Fatal("missing process panel")
+			}
+			panel, _ := elements[i+1].(map[string]any)
+			if panel["tag"] != "collapsible_panel" || panel["expanded"] != false {
+				t.Fatal("process is not collapsed")
+			}
+		}
+	}
+	got, err := retryReducedRichCard(folded, core.ErrCardCapacityExceeded, func(retry string) error {
+		if strings.Contains(retry, richReplyProcessTextID) || !strings.Contains(retry, "original footer") {
+			t.Fatal("first retry did not restore normal layout")
+		}
+		_, ns, _ := decodeRichCard([]byte(retry))
+		text, _ := richCardMainText(ns)
+		if text["content"] != progress+final {
+			t.Fatalf("retry lost text: %q", text["content"])
+		}
+		return nil
+	})
+	if err != nil || got == folded {
+		t.Fatal("capacity retry failed to unfold")
+	}
+	var sent []string
+	err = sendRichCardWithCapacityFallback(folded, func(string) error { return core.ErrCardCapacityExceeded }, func(s string) error { sent = append(sent, s); return nil })
+	if err != nil || !strings.Contains(strings.Join(sent, ""), progress+final) {
+		t.Fatal("plain fallback lost text")
+	}
+	calls := 0
+	other := errors.New("ambiguous delivery")
+	if _, err = retryReducedRichCard(folded, other, func(string) error { calls++; return nil }); err != other || calls != 0 {
+		t.Fatal("unexpected resend")
+	}
+}
+
+func TestFoldRichReplyProcessKeepsOriginalOnUnsafeSplit(t *testing.T) {
+	p := &Platform{}
+	for _, tc := range []struct{ name, process, final, body string }{
+		{"different body", "checking\n", "conclusion", "rendered image"},
+		{"open fence", "before\n```go\n", "line\n```", "before\n```go\nline\n```"},
+		{"budget", strings.Repeat("x", maxRichCardJSONBytes*richActivityBudgetPercent/100), "\nfinal", strings.Repeat("x", maxRichCardJSONBytes*richActivityBudgetPercent/100) + "\nfinal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := buildRichCard(core.CardStatusDone, "", nil, tc.body, false, "")
+			if p.FoldRichReplyProcess(raw, tc.process, tc.final) != raw {
+				t.Fatal("unsafe split should preserve original")
+			}
+		})
+	}
+}
+
+func TestFoldedProcessElementIDFitsCardKit(t *testing.T) {
+	if len(richReplyProcessTextID) > 20 || !regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`).MatchString(richReplyProcessTextID) {
+		t.Fatalf("invalid CardKit element ID: %q", richReplyProcessTextID)
+	}
+}

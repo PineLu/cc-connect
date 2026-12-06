@@ -149,6 +149,13 @@ type CardTemplateSetter interface {
 	SetCardTemplates(summaryTemplate, headerTemplate string, headerMaxLen int)
 }
 
+// RichReplyProcessFolder optionally separates completed reply prose from the
+// tool and reasoning panels. If the input card cannot be split losslessly, the
+// implementation returns it unchanged.
+type RichReplyProcessFolder interface {
+	FoldRichReplyProcess(card, process, final string) string
+}
+
 // CardTemplateData is a value snapshot of one turn, never shared between
 // sessions. Platforms add their own text/status fields at render time.
 type CardTemplateData struct {

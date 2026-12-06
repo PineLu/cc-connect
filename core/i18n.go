@@ -200,6 +200,7 @@ const (
 	MsgCardStopped               MsgKey = "card_stopped"
 	MsgCardStatusWorking         MsgKey = "card_status_working"
 	MsgCardStatusDone            MsgKey = "card_status_done"
+	MsgCardReplyProcess          MsgKey = "card_reply_process"
 	MsgCardExecutionSteps        MsgKey = "card_execution_steps"
 	MsgCardReasoning             MsgKey = "card_reasoning"
 	MsgCardReasoningSteps        MsgKey = "card_reasoning_steps"
@@ -825,6 +826,7 @@ var messages = map[MsgKey]map[Language]string{
 	MsgCardStatusWorking:           {LangEnglish: "Working", LangChinese: "处理中", LangTraditionalChinese: "處理中", LangJapanese: "処理中", LangSpanish: "En curso"},
 	MsgCardStatusWaitingPermission: {LangEnglish: "Waiting for permission", LangChinese: "等待授权", LangTraditionalChinese: "等待授權", LangJapanese: "許可待ち", LangSpanish: "Esperando permiso"},
 	MsgCardStatusDone:              {LangEnglish: "Done", LangChinese: "已完成", LangTraditionalChinese: "已完成", LangJapanese: "完了", LangSpanish: "Completado"},
+	MsgCardReplyProcess:            {LangEnglish: "Progress notes", LangChinese: "查看排查过程", LangTraditionalChinese: "查看排查過程", LangJapanese: "途中経過", LangSpanish: "Notas de progreso"},
 	MsgCardExecutionSteps:          {LangEnglish: "Tools (%d)", LangChinese: "执行过程 · %d 步", LangTraditionalChinese: "執行過程 · %d 步", LangJapanese: "実行過程 · %d ステップ", LangSpanish: "Ejecución · Pasos: %d"},
 	MsgCardReasoning:               {LangEnglish: "Reasoning", LangChinese: "思考过程", LangTraditionalChinese: "思考過程", LangJapanese: "思考過程", LangSpanish: "Razonamiento"},
 	MsgCardReasoningSteps:          {LangEnglish: "Reasoning (%d)", LangChinese: "思考过程 · %d次", LangTraditionalChinese: "思考過程 · %d次", LangJapanese: "思考過程 · %d回", LangSpanish: "Razonamiento (%d)"},
