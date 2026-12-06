@@ -30,6 +30,7 @@ func TestRichReplyProcessFoldsOnlyCompletedTextWithToolBoundary(t *testing.T) {
 		want      bool
 	}{
 		{"watcher style 13 notes", true, 13, "最终结论", "", true},
+		{"watcher trailing blank lines", true, 3, "最终结论\n\n", "", true},
 		{"default off", false, 1, "最终结论", "", false},
 		{"no tool", true, 0, "直接回答", "", false},
 		{"no conclusion after tool", true, 1, "", "", false},
@@ -77,11 +78,11 @@ func TestRichReplyProcessFoldsOnlyCompletedTextWithToolBoundary(t *testing.T) {
 				if p.segments != tc.toolCount {
 					t.Fatalf("counted %d process segments; want %d", p.segments, tc.toolCount)
 				}
-				if p.process != notes.String() || p.final != tc.lastText {
+				if p.process != notes.String() || p.final != strings.TrimRight(tc.lastText, "\n ") {
 					t.Fatalf("wrong boundary: process %q, final %q", p.process, p.final)
 				}
 				h := session.GetHistory(0)
-				if len(h) == 0 || h[len(h)-1].Content != notes.String()+tc.lastText {
+				if len(h) == 0 || h[len(h)-1].Content != notes.String()+strings.TrimRight(tc.lastText, "\n ") {
 					t.Fatal("history changed")
 				}
 			}

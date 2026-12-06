@@ -117,18 +117,40 @@ func (s *knowledgeApprovalService) command(ctx context.Context, args ...string) 
 	return cmd
 }
 
+type knowledgeInspectionFailure string
+
+func (e knowledgeInspectionFailure) Error() string { return string(e) }
+
+func knowledgeInspectionCommandFailure(err error) knowledgeInspectionFailure {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		var reply struct {
+			Code string `json:"error_code"`
+		}
+		if json.Unmarshal(exit.Stderr, &reply) == nil {
+			switch reply.Code {
+			case "not_found":
+				return "not_found"
+			case "expired", "candidate_expired":
+				return "expired"
+			}
+		}
+	}
+	return "inspection_failed"
+}
+
 func (s *knowledgeApprovalService) inspect(ctx context.Context, id string) (knowledgeCandidate, error) {
 	out, err := s.command(ctx, "--inspect-candidate", "--candidate-id="+id).Output()
 	var c knowledgeCandidate
 	if err != nil {
-		return c, err
+		return c, knowledgeInspectionCommandFailure(err)
 	}
 	if json.Unmarshal(out, &c) != nil || !c.Success || c.ID != id || !knowledgeDigest.MatchString(c.Digest) {
-		return c, errors.New("invalid knowledge candidate inspection response")
+		return c, knowledgeInspectionFailure("invalid_receipt")
 	}
 	if !knowledgeField(c.Domain, 64) || !knowledgeField(c.KnowledgeID, 180) || !knowledgeField(c.Title, 96) ||
 		!knowledgeField(c.Summary, 0) || !knowledgeField(c.Scope, 160) {
-		return c, errors.New("knowledge candidate summary is empty, too long, or contains control characters")
+		return c, knowledgeInspectionFailure("invalid_fields")
 	}
 	return c, nil
 }

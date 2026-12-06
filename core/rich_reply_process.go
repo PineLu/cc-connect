@@ -6,10 +6,13 @@ import "strings"
 // holds the ends of non-empty text runs, in the same order they arrived.
 // Do not guess from headings or from a conflicting provider result.
 func splitRichReplyProcess(streamed, complete string, toolTextEnd int, processEnds []int) (process []string, final string, ok bool) {
-	if toolTextEnd <= 0 || toolTextEnd >= len(streamed) || streamed != complete || len(processEnds) == 0 {
+	// Final replies already trim trailing newlines and spaces. Ignore only
+	// that difference; keep the final body and all interior bytes intact.
+	if toolTextEnd <= 0 || toolTextEnd >= len(complete) ||
+		strings.TrimRight(streamed, "\n ") != strings.TrimRight(complete, "\n ") || len(processEnds) == 0 {
 		return nil, "", false
 	}
-	final = streamed[toolTextEnd:]
+	final = complete[toolTextEnd:]
 	if strings.TrimSpace(final) == "" {
 		return nil, "", false
 	}

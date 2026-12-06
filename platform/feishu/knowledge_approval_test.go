@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -363,5 +364,39 @@ printf '%s\n' '{"success":true,"dry_run":false,"knowledge_ids":["demo.fact.first
 	want := `--batch-json=[{"id":"first","digest":"` + batch[0].Digest + `","replace":false},{"id":"second","digest":"` + batch[1].Digest + `","replace":true}]`
 	if len(lines) != 3 || lines[0] != want || lines[1] != "--approval-message=写入知识库" || lines[2] != "--write" {
 		t.Fatalf("unexpected script invocation: %s", body)
+	}
+}
+
+func TestKnowledgeApprovalInspectionNotice(t *testing.T) {
+	base := `{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"原正文"},{"tag":"hr"},{"tag":"markdown","text_size":"notation","content":"原脚注"}]}}`
+	now := time.Now()
+	current := knowledgeCandidate{Created: now, KnowledgeID: "test"}
+	for _, tc := range []struct {
+		candidate knowledgeCandidate
+		err       error
+		seen      bool
+		want      knowledgeInspectionFailure
+	}{
+		{current, nil, false, ""},
+		{current, nil, true, "duplicate_item"},
+		{knowledgeCandidate{Created: now.Add(-2 * time.Minute)}, nil, false, "outside_turn"},
+		{current, knowledgeInspectionCommandFailure(&exec.ExitError{Stderr: []byte(`{"error_code":"not_found","message":"private detail"}`)}), false, "not_found"},
+		{current, knowledgeInspectionCommandFailure(&exec.ExitError{Stderr: []byte(`{"error_code":"expired"}`)}), false, "expired"},
+		{current, knowledgeInspectionCommandFailure(&exec.ExitError{Stderr: []byte(`{"error_code":"unexpected_private_detail"}`)}), false, "inspection_failed"},
+		{current, knowledgeInspectionFailure("invalid_fields"), false, "invalid_fields"},
+	} {
+		reason := knowledgeInlineInspectionReason(tc.candidate, tc.err, now.Add(-time.Minute), now, map[string]bool{"test": tc.seen})
+		if reason != tc.want {
+			t.Fatalf("reason=%q, want %q", reason, tc.want)
+		}
+		if reason == "" {
+			continue
+		}
+		out := knowledgeInlineCardWithNotice(base, reason)
+		_, els, ok := decodeRichCard([]byte(out))
+		if !ok || len(els) != 4 || els[0].(map[string]any)["content"] != "原正文" || els[3].(map[string]any)["content"] != "原脚注" ||
+			!strings.Contains(out, "知识候选未挂载") || strings.Contains(out, "kb-approval:") || strings.Contains(out, "private") {
+			t.Fatalf("unexpected failure card %q", out)
+		}
 	}
 }

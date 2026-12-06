@@ -45,8 +45,13 @@ func (p *Platform) AttachInlineKnowledgeApproval(ctx context.Context, rawCtx, ra
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		c, err := s.inspect(ctx, id)
-		if err != nil || c.Created.Before(startedAt.Add(-time.Second)) || c.Created.After(now.Add(5*time.Second)) || seen[c.KnowledgeID] {
-			slog.Warn(p.tag() + ": inline knowledge batch skipped; at least one candidate did not pass inspection")
+		if reason := knowledgeInlineInspectionReason(c, err, startedAt, now, seen); reason != "" {
+			slog.Warn(p.tag()+": inline knowledge batch skipped", "reason", reason)
+			if notice := knowledgeInlineCardWithNotice(base, reason); notice != "" {
+				if err := p.patchInlineSnapshot(ctx, h, notice); err != nil {
+					slog.Warn(p.tag()+": inline knowledge failure notice not confirmed", "reason", reason)
+				}
+			}
 			return
 		}
 		seen[c.KnowledgeID] = true
@@ -82,6 +87,46 @@ func (p *Platform) AttachInlineKnowledgeApproval(ctx context.Context, rawCtx, ra
 		return
 	}
 	slog.Info(p.tag() + ": inline knowledge approval attached to final card")
+}
+
+func knowledgeInlineInspectionReason(c knowledgeCandidate, err error, startedAt, now time.Time, seen map[string]bool) knowledgeInspectionFailure {
+	if err != nil {
+		if reason, ok := err.(knowledgeInspectionFailure); ok {
+			return reason
+		}
+		return "inspection_failed"
+	}
+	if c.Created.Before(startedAt.Add(-time.Second)) || c.Created.After(now.Add(5*time.Second)) {
+		return "outside_turn"
+	}
+	if seen[c.KnowledgeID] {
+		return "duplicate_item"
+	}
+	return ""
+}
+
+func knowledgeInlineCardWithNotice(base string, reason knowledgeInspectionFailure) string {
+	card, elements, ok := decodeRichCard([]byte(base))
+	if !ok {
+		return ""
+	}
+	text := "候选校验未完成"
+	switch reason {
+	case "not_found":
+		text = "找不到候选，或候选已被使用"
+	case "expired":
+		text = "候选已过期"
+	case "invalid_receipt":
+		text = "候选记录校验失败"
+	case "invalid_fields":
+		text = "候选字段不符合要求"
+	case "outside_turn":
+		text = "候选不属于本轮"
+	case "duplicate_item":
+		text = "候选批次包含重复条目"
+	}
+	notice := map[string]any{"tag": "markdown", "content": "**知识候选未挂载**：" + text + "。未通过此卡写入；如仍需写入，请重新生成候选。"}
+	return renderKnowledgeInlineElements(card, elements, []any{notice})
 }
 
 // Don't invoke the capacity/header fallback here: it may strip existing
@@ -126,21 +171,6 @@ func knowledgeInlineCard(a *knowledgeApproval, state string) string {
 	card, elements, ok := decodeRichCard([]byte(a.baseCard))
 	if !ok {
 		return ""
-	}
-	// BuildRichCard appends HR + notation markdown(s) as the final footer.
-	// Target that suffix; don't treat notation nested inside tool rows as footer.
-	at := len(elements)
-	for at > 0 {
-		node, _ := elements[at-1].(map[string]any)
-		if node["tag"] != "markdown" || node["text_size"] != "notation" {
-			break
-		}
-		at--
-	}
-	if at < len(elements) && at > 0 {
-		if node, _ := elements[at-1].(map[string]any); node["tag"] == "hr" {
-			at--
-		}
 	}
 	batch := a.members()
 	title := fmt.Sprintf("知识候选 · %d 条", len(batch))
@@ -189,6 +219,25 @@ func knowledgeInlineCard(a *knowledgeApproval, state string) string {
 	}
 	if state != "preview_capacity" {
 		insert = append(insert, buildRichPanel("查看原文", []map[string]any{{"tag": "markdown", "content": full.String()}}))
+	}
+	return renderKnowledgeInlineElements(card, elements, insert)
+}
+
+func renderKnowledgeInlineElements(card map[string]any, elements, insert []any) string {
+	// BuildRichCard appends HR + notation markdown(s) as the final footer.
+	// Target that suffix; don't treat notation nested inside tool rows as footer.
+	at := len(elements)
+	for at > 0 {
+		node, _ := elements[at-1].(map[string]any)
+		if node["tag"] != "markdown" || node["text_size"] != "notation" {
+			break
+		}
+		at--
+	}
+	if at < len(elements) && at > 0 {
+		if node, _ := elements[at-1].(map[string]any); node["tag"] == "hr" {
+			at--
+		}
 	}
 	final := make([]any, 0, len(elements)+len(insert))
 	final = append(final, elements[:at]...)
