@@ -31,11 +31,13 @@ func (p *Platform) FoldRichReplyProcess(raw, process, final string) string {
 		{"tag": "markdown", "element_id": richReplyProcessTextID, "content": rendered[0]},
 	})
 	out := make([]any, 0, len(elements)+1)
+	// Reasoning and tools are already directly before the main text. Keep
+	// all three activity panels together without moving the answer or footer.
 	for _, elem := range elements {
-		out = append(out, elem)
 		if node, ok := elem.(map[string]any); ok && node["element_id"] == richCardMainTextElementID {
 			out = append(out, panel)
 		}
+		out = append(out, elem)
 	}
 	card["body"].(map[string]any)["elements"] = out
 	b, err := json.Marshal(card)

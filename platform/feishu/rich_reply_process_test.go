@@ -29,10 +29,10 @@ func TestFoldRichReplyProcessAndCapacityFallback(t *testing.T) {
 	for i, elem := range elements {
 		node, _ := elem.(map[string]any)
 		if node["element_id"] == richCardMainTextElementID {
-			if i+1 >= len(elements) {
-				t.Fatal("missing process panel")
+			if i == 0 {
+				t.Fatal("missing process panel before body")
 			}
-			panel, _ := elements[i+1].(map[string]any)
+			panel, _ := elements[i-1].(map[string]any)
 			if panel["tag"] != "collapsible_panel" || panel["expanded"] != false {
 				t.Fatal("process is not collapsed")
 			}
@@ -61,6 +61,33 @@ func TestFoldRichReplyProcessAndCapacityFallback(t *testing.T) {
 	other := errors.New("ambiguous delivery")
 	if _, err = retryReducedRichCard(folded, other, func(string) error { calls++; return nil }); err != other || calls != 0 {
 		t.Fatal("unexpected resend")
+	}
+}
+
+func TestFoldRichReplyProcessFollowsReasoningAndTools(t *testing.T) {
+	const progress = "Checking the source.\n\n"
+	const final = "**Conclusion:** confirmed."
+	steps := []core.ToolStep{
+		{Kind: core.ToolStepKindThinking, Summary: "Reasoning"},
+		{Kind: core.ToolStepKindTool, Name: "Bash", Summary: "printf ok", Done: true},
+	}
+	p := &Platform{}
+	raw := buildRichCard(core.CardStatusDone, "", steps, progress+final, false, "footer")
+	_, elements, ok := decodeRichCard([]byte(p.FoldRichReplyProcess(raw, progress, final)))
+	if !ok || len(elements) < 4 {
+		t.Fatal("expected three panels and a body")
+	}
+	for i, want := range []string{"Reasoning (1)", "Tools (1)", "Progress notes"} {
+		panel, _ := elements[i].(map[string]any)
+		header, _ := panel["header"].(map[string]any)
+		title, _ := header["title"].(map[string]any)
+		if panel["tag"] != "collapsible_panel" || panel["expanded"] != false || title["content"] != want {
+			t.Fatalf("panel %d = %v; want collapsed %q", i, title["content"], want)
+		}
+	}
+	body, _ := elements[3].(map[string]any)
+	if body["element_id"] != richCardMainTextElementID || body["content"] != final {
+		t.Fatal("final answer should be visible immediately after the panels")
 	}
 }
 
