@@ -11,11 +11,12 @@ type replyProcessTestPlatform struct {
 	*stubRichCardSilentPlatform
 	process, final string
 	useSplit       bool
+	segments       int
 }
 
-func (p *replyProcessTestPlatform) FoldRichReplyProcess(card, process, final string) string {
+func (p *replyProcessTestPlatform) FoldRichReplyProcess(card, process, final string, segments int) string {
 	p.process, p.final = process, final
-	p.useSplit = true
+	p.useSplit, p.segments = true, segments
 	return card + " folded"
 }
 
@@ -50,7 +51,14 @@ func TestRichReplyProcessFoldsOnlyCompletedTextWithToolBoundary(t *testing.T) {
 				msg := fmt.Sprintf("第 %d 段查证进度。\n", i+1)
 				notes.WriteString(msg)
 				id := fmt.Sprint(i)
-				events = append(events, Event{Type: EventText, Content: msg}, Event{Type: EventToolUse, ToolCallID: id, ToolName: "Bash"}, Event{Type: EventToolResult, ToolCallID: id, ToolResult: "ok"})
+				events = append(events,
+					Event{Type: EventText, Content: "第 "},
+					Event{Type: EventText, Content: strings.TrimPrefix(msg, "第 ")},
+					Event{Type: EventToolUse, ToolCallID: id, ToolName: "Bash"},
+					Event{Type: EventToolResult, ToolCallID: id, ToolResult: "ok"},
+					Event{Type: EventToolUse, ToolCallID: id + "-next", ToolName: "Bash"},
+					Event{Type: EventToolResult, ToolCallID: id + "-next", ToolResult: "ok"},
+				)
 			}
 			if tc.lastText != "" {
 				events = append(events, Event{Type: EventText, Content: tc.lastText})
@@ -66,6 +74,9 @@ func TestRichReplyProcessFoldsOnlyCompletedTextWithToolBoundary(t *testing.T) {
 				t.Fatalf("fold=%v, want %v", p.useSplit, tc.want)
 			}
 			if tc.want {
+				if p.segments != tc.toolCount {
+					t.Fatalf("counted %d process segments; want %d", p.segments, tc.toolCount)
+				}
 				if p.process != notes.String() || p.final != tc.lastText {
 					t.Fatalf("wrong boundary: process %q, final %q", p.process, p.final)
 				}

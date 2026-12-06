@@ -14,7 +14,7 @@ func TestFoldRichReplyProcessAndCapacityFallback(t *testing.T) {
 	const final = "**Conclusion:** confirmed."
 	p := &Platform{}
 	raw := buildRichCard(core.CardStatusDone, "", nil, progress+final, false, "original footer")
-	folded := p.FoldRichReplyProcess(raw, progress, final)
+	folded := p.FoldRichReplyProcess(raw, progress, final, 13)
 	if folded == raw {
 		t.Fatal("valid prose was not folded")
 	}
@@ -73,11 +73,11 @@ func TestFoldRichReplyProcessFollowsReasoningAndTools(t *testing.T) {
 	}
 	p := &Platform{}
 	raw := buildRichCard(core.CardStatusDone, "", steps, progress+final, false, "footer")
-	_, elements, ok := decodeRichCard([]byte(p.FoldRichReplyProcess(raw, progress, final)))
+	_, elements, ok := decodeRichCard([]byte(p.FoldRichReplyProcess(raw, progress, final, 13)))
 	if !ok || len(elements) < 4 {
 		t.Fatal("expected three panels and a body")
 	}
-	for i, want := range []string{"Reasoning (1)", "Tools (1)", "Progress notes"} {
+	for i, want := range []string{"Reasoning (1)", "Tools (1)", "Process output · 13 segments"} {
 		panel, _ := elements[i].(map[string]any)
 		header, _ := panel["header"].(map[string]any)
 		title, _ := header["title"].(map[string]any)
@@ -100,7 +100,7 @@ func TestFoldRichReplyProcessKeepsOriginalOnUnsafeSplit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := buildRichCard(core.CardStatusDone, "", nil, tc.body, false, "")
-			if p.FoldRichReplyProcess(raw, tc.process, tc.final) != raw {
+			if p.FoldRichReplyProcess(raw, tc.process, tc.final, 1) != raw {
 				t.Fatal("unsafe split should preserve original")
 			}
 		})

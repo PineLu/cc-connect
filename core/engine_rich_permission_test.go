@@ -41,7 +41,7 @@ type permissionReplyProcessPlatform struct {
 	folded bool
 }
 
-func (p *permissionReplyProcessPlatform) FoldRichReplyProcess(card, _, _ string) string {
+func (p *permissionReplyProcessPlatform) FoldRichReplyProcess(card, _, _ string, _ int) string {
 	p.folded = true
 	return card
 }

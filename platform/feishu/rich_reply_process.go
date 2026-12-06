@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -11,9 +12,9 @@ import (
 // collapsibles are presentation-only and may be removed independently.
 const richReplyProcessTextID = "cc_reply_process"
 
-func (p *Platform) FoldRichReplyProcess(raw, process, final string) string {
+func (p *Platform) FoldRichReplyProcess(raw, process, final string, processSegments int) string {
 	card, elements, ok := decodeRichCard([]byte(raw))
-	if !ok || replyProcessCutsFence(process) {
+	if !ok || processSegments < 1 || replyProcessCutsFence(process) {
 		return raw
 	}
 	main, ok := richCardMainText(elements)
@@ -27,7 +28,8 @@ func (p *Platform) FoldRichReplyProcess(raw, process, final string) string {
 		return raw
 	}
 	main["content"] = rendered[1]
-	panel := buildRichPanel(p.localize(core.MsgCardReplyProcess, "Progress notes"), []map[string]any{
+	title := fmt.Sprintf(p.localize(core.MsgCardReplyProcess, "Process output · %d segments"), processSegments)
+	panel := buildRichPanel(title, []map[string]any{
 		{"tag": "markdown", "element_id": richReplyProcessTextID, "content": rendered[0]},
 	})
 	out := make([]any, 0, len(elements)+1)

@@ -6128,7 +6128,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var lastRichCardLen int
 	var cardMessageID any
 	var partialText string
-	lastToolTextEnd := 0
+	lastToolTextEnd, processSegments := 0, 0
 	skipReplyProcess := false
 	var resumeRichCardAfterPermission bool
 	var countsCardUpdates *richCountsUpdater
@@ -6592,7 +6592,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			segmentStart = 0
 			silentHold = false
 			partialText = ""
-			skipReplyProcess = true
+			lastToolTextEnd, processSegments, skipReplyProcess = 0, 0, true
 			cardAnswerText.Reset()
 			lastRichCardUpdate = time.Time{}
 			lastRichCardLen = 0
@@ -6708,6 +6708,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventToolUse:
 			toolCount++
+			// Consecutive tool events may have no prose between them, and a
+			// single visible segment can arrive in multiple EventText chunks.
+			if strings.TrimSpace(partialText[lastToolTextEnd:]) != "" {
+				processSegments++
+			}
 			lastToolTextEnd = len(partialText)
 			refreshCardData(p)
 			if hasRichCard {
@@ -7679,7 +7684,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if folder, ok := p.(RichReplyProcessFolder); ok && e.display.FoldReplyProcess &&
 					!skipReplyProcess && richSegmentStart == 0 && len(parts) == 1 {
 					if process, final, ok := splitRichReplyProcess(partialText, parts[0], lastToolTextEnd); ok {
-						finalCard = folder.FoldRichReplyProcess(finalCard, process, final)
+						finalCard = folder.FoldRichReplyProcess(finalCard, process, final, processSegments)
 					}
 				}
 				if cardMessageID != nil {
@@ -7922,7 +7927,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				toolSteps = nil
 				inlineCandidates, inlineCandidateOverflow = nil, false
 				partialText = ""
-				lastToolTextEnd, skipReplyProcess = 0, false
+				lastToolTextEnd, processSegments, skipReplyProcess = 0, 0, false
 				richSegmentStart = 0
 				lastRichCardUpdate = time.Time{}
 				lastRichCardLen = 0
