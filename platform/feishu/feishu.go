@@ -7851,6 +7851,13 @@ func (p *Platform) replacePreviewCard(ctx context.Context, h *feishuPreviewHandl
 	}
 	cardJSON, err = retryReducedRichCard(cardJSON, err, update)
 	if err == nil {
+		if strings.Contains(cardJSON, richReplyProcessTextID) {
+			if _, elements, ok := decodeRichCard([]byte(cardJSON)); ok {
+				if _, folded := unfoldRichReplyProcess(elements); folded {
+					slog.Info(p.tag()+": folded reply process delivered", "message_id", h.messageID)
+				}
+			}
+		}
 		h.mu.Lock()
 		h.streamFixedBytes = richCardStreamFixedBytes(cardJSON)
 		if deduplicate {

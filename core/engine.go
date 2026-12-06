@@ -340,6 +340,7 @@ var RestartCh = make(chan RestartRequest, 1)
 type DisplayCfg struct {
 	Mode             string // "full" (default), "compact", or "quiet" — thinking/tool visibility
 	CardMode         string // "legacy" (default) or "rich" (Card 2.0 Feishu)
+	FoldReplyProcess bool   // Fold pre-tool prose in completed rich cards
 	RichActivityMode string // "full" (default) or "counts_only" for streaming rich cards
 	ThinkingMessages bool
 	ThinkingMaxLen   int  // max runes for thinking preview; 0 = no truncation
@@ -6127,6 +6128,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var lastRichCardLen int
 	var cardMessageID any
 	var partialText string
+	var replyProcess richReplyProcess
 	var resumeRichCardAfterPermission bool
 	var countsCardUpdates *richCountsUpdater
 	stopCountsCardUpdates := func() {
@@ -6589,6 +6591,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			segmentStart = 0
 			silentHold = false
 			partialText = ""
+			replyProcess.block("hook_rejected")
 			cardAnswerText.Reset()
 			lastRichCardUpdate = time.Time{}
 			lastRichCardLen = 0
@@ -6704,6 +6707,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventToolUse:
 			toolCount++
+			if hasRichCard && e.display.FoldReplyProcess {
+				replyProcess.beforeTool()
+			}
 			refreshCardData(p)
 			if hasRichCard {
 				// When tool messages are suppressed, skip card updates on tool events.
@@ -6991,6 +6997,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 					textParts = append(textParts, content)
 					partialText += content
+					if hasRichCard && e.display.FoldReplyProcess {
+						replyProcess.appendText(content)
+					}
 					if hasRichCard {
 						if !silentHold {
 							// Lazy creation: if we held during the first text events and
@@ -7077,9 +7086,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventUserInputRequest:
+			replyProcess.block("user_input")
 			e.showAsyncUserInput(state, p, replyCtx, event)
 
 		case EventPermissionRequest:
+			replyProcess.block("permission")
 			// extension_select is a Pi extension UI request routed via the
 			// AskUserQuestion rich-card path. The pi session adapter populates
 			// event.Questions so it renders as a button card (same UX as Claude
@@ -7669,6 +7680,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				wantInline := supportsInline && len(inlineCandidates) != 0 && !inlineCandidateOverflow && len(parts) == 1
 				finalBody := resolveRichCardMarkdown(parts[0], true)
 				finalCard := renderRichCard(p, CardStatusDone, "", toolSteps, finalBody, false, richStatusFooter, countsOnly)
+				if folder, ok := p.(RichReplyProcessFolder); ok && e.display.FoldReplyProcess {
+					process, final, reason := replyProcess.finish(cardResponse)
+					if len(process) > 0 && (richSegmentStart > 0 || len(parts) != 1) {
+						reason = "multiple_card_parts"
+					}
+					if reason != "" {
+						slog.Info("rich card: reply process not folded", "session", session.ID, "reason", reason)
+					} else if len(process) > 0 {
+						finalCard = folder.FoldRichReplyProcess(finalCard, process, final)
+					}
+				}
 				if cardMessageID != nil {
 					// Forced final flush via cardkit-v1 streaming text update before
 					// flipping status to Done via full-card Patch. The throttle in the
@@ -7909,6 +7931,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				toolSteps = nil
 				inlineCandidates, inlineCandidateOverflow = nil, false
 				partialText = ""
+				replyProcess = richReplyProcess{}
 				richSegmentStart = 0
 				lastRichCardUpdate = time.Time{}
 				lastRichCardLen = 0

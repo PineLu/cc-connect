@@ -36,12 +36,22 @@ func (p *trackedRichPermissionPlatform) StreamRichCardText(ctx context.Context, 
 	return p.stubRichCardSilentPlatform.StreamRichCardText(ctx, handle, content)
 }
 
+type permissionReplyProcessPlatform struct {
+	trackedRichPermissionPlatform
+	folded bool
+}
+
+func (p *permissionReplyProcessPlatform) FoldRichReplyProcess(card string, _ []string, _ string) string {
+	p.folded = true
+	return card
+}
+
 func TestRichCardPermissionContinuationReusesSameCard(t *testing.T) {
-	p := &trackedRichPermissionPlatform{
+	p := &permissionReplyProcessPlatform{trackedRichPermissionPlatform: trackedRichPermissionPlatform{
 		stubRichCardSilentPlatform: stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}},
-	}
+	}}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
-	e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "rich", ToolMessages: true})
+	e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "rich", ToolMessages: true, FoldReplyProcess: true})
 	key := "feishu:rich-permission-continuation"
 	session := e.sessions.GetOrCreateActive(key)
 	agentSession := newControllableSession("s-rich-permission-continuation")
@@ -99,6 +109,9 @@ func TestRichCardPermissionContinuationReusesSameCard(t *testing.T) {
 	if len(updates) == 0 || !strings.Contains(updates[len(updates)-1], "status=done steps=2") ||
 		!strings.Contains(updates[len(updates)-1], "before permission") || !strings.Contains(updates[len(updates)-1], "after permission") {
 		t.Fatalf("final card did not retain both segments and both tool steps: %v", updates)
+	}
+	if p.folded {
+		t.Fatal("turn with user permission must keep the existing body layout")
 	}
 	p.trackerMu.Lock()
 	updateHandles := append([]any(nil), p.updateHandle...)

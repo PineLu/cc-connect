@@ -227,6 +227,7 @@ type DisplayConfig struct {
 	Mode                  *string `toml:"mode"`               // "full" (default), "compact", or "quiet"
 	CardMode              *string `toml:"card_mode"`          // "legacy" (default) or "rich" (Card 2.0 Feishu)
 	RichActivityMode      *string `toml:"rich_activity_mode"` // "full" (default) or "counts_only" for active rich cards
+	FoldReplyProcess      *bool   `toml:"fold_reply_process,omitempty"`
 	CardSummaryTemplate   *string `toml:"card_summary_template,omitempty"`
 	CardHeaderTemplate    *string `toml:"card_header_template,omitempty"`
 	CardHeaderStyle       *string `toml:"card_header_style,omitempty"`
@@ -1128,6 +1129,14 @@ func EffectiveRichActivityMode(cfg *Config, proj *ProjectConfig) string {
 		return strings.ToLower(strings.TrimSpace(*cfg.Display.RichActivityMode))
 	}
 	return "full"
+}
+
+// EffectiveFoldReplyProcess defaults off; false explicitly overrides a global true.
+func EffectiveFoldReplyProcess(cfg *Config, proj *ProjectConfig) bool {
+	if proj != nil && proj.Display != nil && proj.Display.FoldReplyProcess != nil {
+		return *proj.Display.FoldReplyProcess
+	}
+	return cfg.Display.FoldReplyProcess != nil && *cfg.Display.FoldReplyProcess
 }
 
 // EffectiveCardTemplates resolves project display overrides independently.
