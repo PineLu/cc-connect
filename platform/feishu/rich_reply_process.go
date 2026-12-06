@@ -12,26 +12,37 @@ import (
 // collapsibles are presentation-only and may be removed independently.
 const richReplyProcessTextID = "cc_reply_process"
 
-func (p *Platform) FoldRichReplyProcess(raw, process, final string, processSegments int) string {
+func (p *Platform) FoldRichReplyProcess(raw string, process []string, final string) string {
 	card, elements, ok := decodeRichCard([]byte(raw))
-	if !ok || processSegments < 1 || replyProcessCutsFence(process) {
+	if !ok || len(process) == 0 {
 		return raw
 	}
 	main, ok := richCardMainText(elements)
 	if !ok {
 		return raw
 	}
-	rendered := sanitizeCardMarkdownSegmentsForCard([]string{process, final})
+	for _, segment := range process {
+		if strings.TrimSpace(segment) == "" || replyProcessCutsFence(segment) {
+			return raw
+		}
+	}
+	fragments := append(append(make([]string, 0, len(process)+1), process...), final)
+	rendered := sanitizeCardMarkdownSegmentsForCard(fragments)
 	// The existing card can already have a different body (e.g. resolved
 	// attachments). Never change it if independent rendering changes any text.
-	if original, _ := main["content"].(string); original != rendered[0]+rendered[1] {
+	if original, _ := main["content"].(string); original != strings.Join(rendered, "") {
 		return raw
 	}
-	main["content"] = rendered[1]
-	title := fmt.Sprintf(p.localize(core.MsgCardReplyProcess, "Process output · %d segments"), processSegments)
-	panel := buildRichPanel(title, []map[string]any{
-		{"tag": "markdown", "element_id": richReplyProcessTextID, "content": rendered[0]},
-	})
+	main["content"] = rendered[len(process)]
+	title := fmt.Sprintf(p.localize(core.MsgCardReplyProcess, "Process output · %d segments"), len(process))
+	children := make([]map[string]any, 0, len(process))
+	for _, segment := range rendered[:len(process)] {
+		children = append(children, map[string]any{"tag": "markdown", "content": segment})
+	}
+	// The panel provides spacing between the text blocks; do not insert any
+	// presentation whitespace into the stored text needed by fallback.
+	children[0]["element_id"] = richReplyProcessTextID
+	panel := buildRichPanel(title, children)
 	out := make([]any, 0, len(elements)+1)
 	// Reasoning and tools are already directly before the main text. Keep
 	// all three activity panels together without moving the answer or footer.
@@ -83,16 +94,25 @@ func unfoldRichReplyProcess(elements []any) ([]any, bool) {
 			continue
 		}
 		children, _ := panel["elements"].([]any)
-		if len(children) != 1 {
+		if len(children) == 0 {
 			continue
 		}
-		child, _ := children[0].(map[string]any)
-		process, processOK := child["content"].(string)
+		first, _ := children[0].(map[string]any)
 		final, finalOK := main["content"].(string)
-		if child["element_id"] != richReplyProcessTextID || !processOK || !finalOK {
+		if first["element_id"] != richReplyProcessTextID || !finalOK {
 			continue
 		}
-		main["content"] = process + final
+		var restored strings.Builder
+		for _, child := range children {
+			node, _ := child.(map[string]any)
+			text, ok := node["content"].(string)
+			if node["tag"] != "markdown" || !ok {
+				return elements, false
+			}
+			restored.WriteString(text)
+		}
+		restored.WriteString(final)
+		main["content"] = restored.String()
 		out := make([]any, 0, len(elements)-1)
 		out = append(out, elements[:i]...)
 		return append(out, elements[i+1:]...), true

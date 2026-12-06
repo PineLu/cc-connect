@@ -153,7 +153,7 @@ type CardTemplateSetter interface {
 // tool and reasoning panels. If the input card cannot be split losslessly, the
 // implementation returns it unchanged.
 type RichReplyProcessFolder interface {
-	FoldRichReplyProcess(card, process, final string, processSegments int) string
+	FoldRichReplyProcess(card string, process []string, final string) string
 }
 
 // CardTemplateData is a value snapshot of one turn, never shared between

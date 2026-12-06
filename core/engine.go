@@ -6128,7 +6128,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var lastRichCardLen int
 	var cardMessageID any
 	var partialText string
-	lastToolTextEnd, processSegments := 0, 0
+	lastToolTextEnd := 0
+	var processEnds []int
 	skipReplyProcess := false
 	var resumeRichCardAfterPermission bool
 	var countsCardUpdates *richCountsUpdater
@@ -6592,7 +6593,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			segmentStart = 0
 			silentHold = false
 			partialText = ""
-			lastToolTextEnd, processSegments, skipReplyProcess = 0, 0, true
+			lastToolTextEnd, processEnds, skipReplyProcess = 0, nil, true
 			cardAnswerText.Reset()
 			lastRichCardUpdate = time.Time{}
 			lastRichCardLen = 0
@@ -6711,7 +6712,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Consecutive tool events may have no prose between them, and a
 			// single visible segment can arrive in multiple EventText chunks.
 			if strings.TrimSpace(partialText[lastToolTextEnd:]) != "" {
-				processSegments++
+				processEnds = append(processEnds, len(partialText))
 			}
 			lastToolTextEnd = len(partialText)
 			refreshCardData(p)
@@ -7683,8 +7684,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				finalCard := renderRichCard(p, CardStatusDone, "", toolSteps, finalBody, false, richStatusFooter, countsOnly)
 				if folder, ok := p.(RichReplyProcessFolder); ok && e.display.FoldReplyProcess &&
 					!skipReplyProcess && richSegmentStart == 0 && len(parts) == 1 {
-					if process, final, ok := splitRichReplyProcess(partialText, parts[0], lastToolTextEnd); ok {
-						finalCard = folder.FoldRichReplyProcess(finalCard, process, final, processSegments)
+					if process, final, ok := splitRichReplyProcess(partialText, parts[0], lastToolTextEnd, processEnds); ok {
+						finalCard = folder.FoldRichReplyProcess(finalCard, process, final)
 					}
 				}
 				if cardMessageID != nil {
@@ -7927,7 +7928,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				toolSteps = nil
 				inlineCandidates, inlineCandidateOverflow = nil, false
 				partialText = ""
-				lastToolTextEnd, processSegments, skipReplyProcess = 0, 0, false
+				lastToolTextEnd, processEnds, skipReplyProcess = 0, nil, false
 				richSegmentStart = 0
 				lastRichCardUpdate = time.Time{}
 				lastRichCardLen = 0

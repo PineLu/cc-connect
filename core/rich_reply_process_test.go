@@ -14,9 +14,9 @@ type replyProcessTestPlatform struct {
 	segments       int
 }
 
-func (p *replyProcessTestPlatform) FoldRichReplyProcess(card, process, final string, segments int) string {
-	p.process, p.final = process, final
-	p.useSplit, p.segments = true, segments
+func (p *replyProcessTestPlatform) FoldRichReplyProcess(card string, process []string, final string) string {
+	p.process, p.final = strings.Join(process, ""), final
+	p.useSplit, p.segments = true, len(process)
 	return card + " folded"
 }
 
