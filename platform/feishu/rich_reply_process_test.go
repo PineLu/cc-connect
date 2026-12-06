@@ -1,6 +1,7 @@
 package feishu
 
 import (
+	"context"
 	"errors"
 	"regexp"
 	"strings"
@@ -122,5 +123,30 @@ func TestFoldRichReplyProcessKeepsOriginalOnUnsafeSplit(t *testing.T) {
 func TestFoldedProcessElementIDFitsCardKit(t *testing.T) {
 	if len(richReplyProcessTextID) > 20 || !regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*$`).MatchString(richReplyProcessTextID) {
 		t.Fatalf("invalid CardKit element ID: %q", richReplyProcessTextID)
+	}
+}
+
+func TestFoldRichReplyProcessNormalizesMentionsLikeFullCard(t *testing.T) {
+	p := &Platform{}
+	const final = "结果：<at user_id=\"ou_final\">Reviewer</at>\n\n`<at user_id=\"ou_example\">example</at>`"
+	process := []string{"开始排查。", "已同步 <at user_id=\"ou_process\">Operator</at>。\n\n"}
+	full := strings.Join(process, "") + final
+	resolved := p.ResolveRichCardMarkdown(context.Background(), full, true)
+	raw := p.BuildRichCard(core.CardStatusDone, "", nil, resolved, false, "original footer")
+	folded := p.FoldRichReplyProcess(raw, process, final)
+	if folded == raw || !strings.Contains(folded, "original footer") {
+		t.Fatal("mention conversion prevented lossless folding")
+	}
+	_, elems, _ := decodeRichCard([]byte(folded))
+	main, _ := richCardMainText(elems)
+	finalBody := main["content"].(string)
+	if !strings.Contains(finalBody, "<at id=ou_final></at>") ||
+		!strings.Contains(finalBody, `<at user_id="ou_example">example</at>`) {
+		t.Fatal("mention or literal code example changed")
+	}
+	_, origElems, _ := decodeRichCard([]byte(raw))
+	origMain, _ := richCardMainText(origElems)
+	if _, ok := unfoldRichReplyProcess(elems); !ok || main["content"] != origMain["content"] {
+		t.Fatal("budget fallback would change the rendered body")
 	}
 }

@@ -2,33 +2,69 @@ package core
 
 import "strings"
 
-// toolTextEnd is the byte offset before the last tool started. processEnds
-// holds the ends of non-empty text runs, in the same order they arrived.
-// Do not guess from headings or from a conflicting provider result.
-func splitRichReplyProcess(streamed, complete string, toolTextEnd int, processEnds []int) (process []string, final string, ok bool) {
-	// Final replies already trim trailing newlines and spaces. Ignore only
-	// that difference; keep the final body and all interior bytes intact.
-	if toolTextEnd <= 0 || toolTextEnd >= len(complete) ||
-		strings.TrimRight(streamed, "\n ") != strings.TrimRight(complete, "\n ") || len(processEnds) == 0 {
-		return nil, "", false
+// richReplyProcess records visible prose as tool boundaries arrive. The
+// final reply and history have a separate, authoritative text path.
+type richReplyProcess struct {
+	current strings.Builder
+	process []string
+	blocked string
+}
+
+func (r *richReplyProcess) appendText(text string) {
+	if r.blocked == "" {
+		r.current.WriteString(text)
 	}
-	final = complete[toolTextEnd:]
+}
+
+func (r *richReplyProcess) beforeTool() {
+	if r.blocked != "" {
+		return
+	}
+	text := r.current.String()
+	if strings.TrimSpace(text) == "" {
+		// Keep whitespace between tools without counting another segment.
+		if n := len(r.process); n > 0 && text != "" {
+			r.process[n-1] += text
+			r.current.Reset()
+		}
+		return
+	}
+	r.process = append(r.process, text)
+	r.current.Reset()
+}
+
+func (r *richReplyProcess) block(reason string) {
+	if r.blocked == "" {
+		r.blocked = reason
+	}
+	r.current.Reset()
+	r.process = nil
+}
+
+func (r *richReplyProcess) finish(complete string) (process []string, final, reason string) {
+	if r.blocked != "" {
+		return nil, "", r.blocked
+	}
+	if len(r.process) == 0 {
+		return nil, "", ""
+	}
+	final = strings.TrimRight(r.current.String(), "\n ")
 	if strings.TrimSpace(final) == "" {
-		return nil, "", false
+		return nil, "", "no_final_text"
 	}
-	process = make([]string, 0, len(processEnds))
-	start := 0
-	for i, end := range processEnds {
-		if end <= start || end > toolTextEnd || strings.TrimSpace(streamed[start:end]) == "" {
-			return nil, "", false
+
+	// Validate against the authoritative *raw* reply without rediscovering
+	// any boundaries, rewriting history, or comparing raw with rendered text.
+	remaining := strings.TrimRight(complete, "\n ")
+	for _, segment := range r.process {
+		var ok bool
+		remaining, ok = strings.CutPrefix(remaining, segment)
+		if !ok {
+			return nil, "", "final_text_mismatch"
 		}
-		if i == len(processEnds)-1 {
-			// Keep any whitespace that arrived between consecutive tools
-			// without creating another visible segment for it.
-			end = toolTextEnd
-		}
-		process = append(process, streamed[start:end])
-		start = end
 	}
-	return process, final, true
+	if remaining != final {
+		return nil, "", "final_text_mismatch"
+	}
+	return r.process, final, ""
 }

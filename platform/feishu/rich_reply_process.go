@@ -3,6 +3,7 @@ package feishu
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -13,25 +14,39 @@ import (
 const richReplyProcessTextID = "cc_reply_process"
 
 func (p *Platform) FoldRichReplyProcess(raw string, process []string, final string) string {
-	card, elements, ok := decodeRichCard([]byte(raw))
-	if !ok || len(process) == 0 {
+	if len(process) == 0 {
 		return raw
+	}
+	keepOriginal := func(reason string) string {
+		slog.Info(p.tag()+": reply process not folded", "reason", reason, "segments", len(process))
+		return raw
+	}
+	card, elements, ok := decodeRichCard([]byte(raw))
+	if !ok {
+		return keepOriginal("unsupported_card")
 	}
 	main, ok := richCardMainText(elements)
 	if !ok {
-		return raw
+		return keepOriginal("missing_card_body")
 	}
 	for _, segment := range process {
 		if strings.TrimSpace(segment) == "" || replyProcessCutsFence(segment) {
-			return raw
+			return keepOriginal("unsafe_markdown_boundary")
 		}
 	}
 	fragments := append(append(make([]string, 0, len(process)+1), process...), final)
+	// The complete card already passed through ResolveRichCardMarkdown.
+	// Apply the same pure mention conversion before sanitizing the segments.
+	// Do not resolve remote images again; retain the original card if image
+	// resolution or any context-sensitive Markdown would change the body.
+	for i, segment := range fragments {
+		fragments[i] = convertFeishuTextMentionsToCardMentions(segment)
+	}
 	rendered := sanitizeCardMarkdownSegmentsForCard(fragments)
-	// The existing card can already have a different body (e.g. resolved
-	// attachments). Never change it if independent rendering changes any text.
+	// Compare rendered with rendered only, as a lossless fallback guard.
+	// The event collector has already decided where each segment belongs.
 	if original, _ := main["content"].(string); original != strings.Join(rendered, "") {
-		return raw
+		return keepOriginal("rendered_body_changed")
 	}
 	main["content"] = rendered[len(process)]
 	title := fmt.Sprintf(p.localize(core.MsgCardReplyProcess, "Process output · %d segments"), len(process))
@@ -54,8 +69,11 @@ func (p *Platform) FoldRichReplyProcess(raw string, process []string, final stri
 	}
 	card["body"].(map[string]any)["elements"] = out
 	b, err := json.Marshal(card)
-	if err != nil || !richCardFits(b, false) {
-		return raw
+	if err != nil {
+		return keepOriginal("invalid_folded_card")
+	}
+	if !richCardFits(b, false) {
+		return keepOriginal("card_budget")
 	}
 	return string(b)
 }

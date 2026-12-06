@@ -89,3 +89,31 @@ func TestRichReplyProcessFoldsOnlyCompletedTextWithToolBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestRichReplyProcessKeepsWhitespaceAndResetsAfterInterruption(t *testing.T) {
+	var r richReplyProcess
+	r.appendText("first")
+	r.appendText(" part")
+	r.beforeTool()
+	r.appendText("\n\n")
+	r.beforeTool()
+	r.appendText("second")
+	r.beforeTool()
+	r.appendText("final\n ")
+	process, final, reason := r.finish("first part\n\nsecondfinal")
+	if reason != "" || len(process) != 2 || process[0] != "first part\n\n" || process[1] != "second" || final != "final" {
+		t.Fatalf("unexpected segments: %q + %q (%s)", process, final, reason)
+	}
+	r.block("permission")
+	r.appendText("ignored")
+	if p, _, reason := r.finish("ignored"); p != nil || reason != "permission" {
+		t.Fatalf("interrupted turn folded: %q (%s)", p, reason)
+	}
+	r = richReplyProcess{}
+	r.appendText("next progress")
+	r.beforeTool()
+	r.appendText("next final")
+	if p, f, reason := r.finish("next progressnext final"); len(p) != 1 || f != "next final" || reason != "" {
+		t.Fatalf("next turn inherited state: %q + %q (%s)", p, f, reason)
+	}
+}

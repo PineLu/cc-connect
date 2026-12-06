@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"unicode/utf8"
 
@@ -247,6 +248,7 @@ func retryReducedRichCard(raw string, err error, update func(string) error) (str
 			if unfolded, changed := unfoldRichReplyProcess(elements); changed {
 				card["body"].(map[string]any)["elements"] = unfolded
 				if b, marshalErr := json.Marshal(card); marshalErr == nil {
+					slog.Info("feishu: reply process unfolded before retry", "reason", "card_capacity")
 					raw = string(b)
 					err = update(raw)
 					if err == nil {

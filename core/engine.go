@@ -6128,9 +6128,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var lastRichCardLen int
 	var cardMessageID any
 	var partialText string
-	lastToolTextEnd := 0
-	var processEnds []int
-	skipReplyProcess := false
+	var replyProcess richReplyProcess
 	var resumeRichCardAfterPermission bool
 	var countsCardUpdates *richCountsUpdater
 	stopCountsCardUpdates := func() {
@@ -6593,7 +6591,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			segmentStart = 0
 			silentHold = false
 			partialText = ""
-			lastToolTextEnd, processEnds, skipReplyProcess = 0, nil, true
+			replyProcess.block("hook_rejected")
 			cardAnswerText.Reset()
 			lastRichCardUpdate = time.Time{}
 			lastRichCardLen = 0
@@ -6709,12 +6707,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventToolUse:
 			toolCount++
-			// Consecutive tool events may have no prose between them, and a
-			// single visible segment can arrive in multiple EventText chunks.
-			if strings.TrimSpace(partialText[lastToolTextEnd:]) != "" {
-				processEnds = append(processEnds, len(partialText))
+			if hasRichCard && e.display.FoldReplyProcess {
+				replyProcess.beforeTool()
 			}
-			lastToolTextEnd = len(partialText)
 			refreshCardData(p)
 			if hasRichCard {
 				// When tool messages are suppressed, skip card updates on tool events.
@@ -7002,6 +6997,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 					textParts = append(textParts, content)
 					partialText += content
+					if hasRichCard && e.display.FoldReplyProcess {
+						replyProcess.appendText(content)
+					}
 					if hasRichCard {
 						if !silentHold {
 							// Lazy creation: if we held during the first text events and
@@ -7088,11 +7086,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventUserInputRequest:
-			skipReplyProcess = true
+			replyProcess.block("user_input")
 			e.showAsyncUserInput(state, p, replyCtx, event)
 
 		case EventPermissionRequest:
-			skipReplyProcess = true
+			replyProcess.block("permission")
 			// extension_select is a Pi extension UI request routed via the
 			// AskUserQuestion rich-card path. The pi session adapter populates
 			// event.Questions so it renders as a button card (same UX as Claude
@@ -7682,9 +7680,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				wantInline := supportsInline && len(inlineCandidates) != 0 && !inlineCandidateOverflow && len(parts) == 1
 				finalBody := resolveRichCardMarkdown(parts[0], true)
 				finalCard := renderRichCard(p, CardStatusDone, "", toolSteps, finalBody, false, richStatusFooter, countsOnly)
-				if folder, ok := p.(RichReplyProcessFolder); ok && e.display.FoldReplyProcess &&
-					!skipReplyProcess && richSegmentStart == 0 && len(parts) == 1 {
-					if process, final, ok := splitRichReplyProcess(partialText, parts[0], lastToolTextEnd, processEnds); ok {
+				if folder, ok := p.(RichReplyProcessFolder); ok && e.display.FoldReplyProcess {
+					process, final, reason := replyProcess.finish(cardResponse)
+					if len(process) > 0 && (richSegmentStart > 0 || len(parts) != 1) {
+						reason = "multiple_card_parts"
+					}
+					if reason != "" {
+						slog.Info("rich card: reply process not folded", "session", session.ID, "reason", reason)
+					} else if len(process) > 0 {
 						finalCard = folder.FoldRichReplyProcess(finalCard, process, final)
 					}
 				}
@@ -7928,7 +7931,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				toolSteps = nil
 				inlineCandidates, inlineCandidateOverflow = nil, false
 				partialText = ""
-				lastToolTextEnd, processEnds, skipReplyProcess = 0, nil, false
+				replyProcess = richReplyProcess{}
 				richSegmentStart = 0
 				lastRichCardUpdate = time.Time{}
 				lastRichCardLen = 0
