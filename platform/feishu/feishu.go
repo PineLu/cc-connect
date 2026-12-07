@@ -4917,8 +4917,13 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 		_, err := p.replyMessage(ctx, rc, msgType, raw)
 		if msgType == larkim.MsgTypeInteractive {
 			if reduced, ok := p.withoutRejectedHeaderDecoration(raw, err); ok {
-				_, err = p.replyMessage(ctx, rc, msgType, reduced)
+				raw = reduced
+				_, err = p.replyMessage(ctx, rc, msgType, raw)
 			}
+			_, err = retryInvalidCardMention(raw, err, func(card string) error {
+				_, err := p.replyMessage(ctx, rc, msgType, card)
+				return err
+			})
 		}
 		return err
 	}
@@ -6384,8 +6389,12 @@ func (p *Platform) sendNewMessageToChat(ctx context.Context, rc replyContext, ms
 		err := p.createMessage(ctx, rc.chatID, rc.receiveIDType, msgType, raw, "send")
 		if msgType == larkim.MsgTypeInteractive {
 			if reduced, ok := p.withoutRejectedHeaderDecoration(raw, err); ok {
-				err = p.createMessage(ctx, rc.chatID, rc.receiveIDType, msgType, reduced, "send")
+				raw = reduced
+				err = p.createMessage(ctx, rc.chatID, rc.receiveIDType, msgType, raw, "send")
 			}
+			_, err = retryInvalidCardMention(raw, err, func(card string) error {
+				return p.createMessage(ctx, rc.chatID, rc.receiveIDType, msgType, card, "send")
+			})
 		}
 		return err
 	}
@@ -7850,6 +7859,7 @@ func (p *Platform) replacePreviewCard(ctx context.Context, h *feishuPreviewHandl
 		err = update(cardJSON)
 	}
 	cardJSON, err = retryReducedRichCard(cardJSON, err, update)
+	cardJSON, err = retryInvalidCardMention(cardJSON, err, update)
 	if err == nil {
 		if strings.Contains(cardJSON, richReplyProcessTextID) {
 			if _, elements, ok := decodeRichCard([]byte(cardJSON)); ok {
