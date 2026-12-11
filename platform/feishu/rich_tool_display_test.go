@@ -256,3 +256,14 @@ func TestRichToolSemanticInputDoesNotReparseACPText(t *testing.T) {
 		}
 	}
 }
+
+func TestRichToolDisplayBrowserCodeNavigation(t *testing.T) {
+	d := buildToolDisplay("playwright_browser_run_code", `{"code":"async (page) => { await page.goto('https://example.com/path?token=HIDE_ME#PRIVATE'); await page.fill('#x', 'NOT_FOR_CARD'); }"}`)
+	if d.Title != "Browser" || !strings.Contains(d.Detail, "https://example.com/path") || strings.Contains(d.Detail, "HIDE_ME") || strings.Contains(d.Detail, "PRIVATE") || strings.Contains(d.Detail, "NOT_FOR_CARD") {
+		t.Fatalf("unexpected browser detail: %+v", d)
+	}
+	d = buildToolDisplay("playwright_browser_run_code", `{"code":"sendPassword('NOT_FOR_CARD')"}`)
+	if d.Detail != d.Title {
+		t.Fatalf("script should not turn into visible detail: %+v", d)
+	}
+}

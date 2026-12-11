@@ -8189,6 +8189,7 @@ func appendRichToolUse(steps []ToolStep, event Event, maxLen int, formatter Rich
 	if step.Done {
 		step.FinishedAt = event.ToolObservedAt
 	}
+	applyRichToolNativeTiming(&step, event)
 	// Preserve the existing checklist coalescing only for ID-less events.
 	if event.ToolCallID == "" && strings.EqualFold(event.ToolName, "TodoWrite") {
 		for i := len(steps) - 1; i >= 0; i-- {
@@ -8199,6 +8200,15 @@ func appendRichToolUse(steps []ToolStep, event Event, maxLen int, formatter Rich
 		}
 	}
 	return append(steps, step)
+}
+
+// A bundled terminal event can carry both real timestamps even though it never
+// emitted a separate running event. Use the pair together, never a guessed duration.
+func applyRichToolNativeTiming(step *ToolStep, event Event) {
+	if !toolEventTerminal(event) || event.ToolStartedAt.IsZero() || event.ToolFinishedAt.Before(event.ToolStartedAt) {
+		return
+	}
+	step.StartedAt, step.FinishedAt = event.ToolStartedAt, event.ToolFinishedAt
 }
 
 func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen int, formatters ...RichToolInputFormatter) []ToolStep {
@@ -8288,6 +8298,9 @@ func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen in
 		}
 		if terminal {
 			step.Done = true
+			if !failed || incomingFailure {
+				applyRichToolNativeTiming(step, event)
+			}
 			if step.FinishedAt.IsZero() && (step.StartedAt.IsZero() || !event.ToolObservedAt.Before(step.StartedAt)) {
 				step.FinishedAt = event.ToolObservedAt
 			}

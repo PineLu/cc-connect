@@ -87,3 +87,19 @@ func TestRichToolProvisionalOutcomeCannotCompleteCall(t *testing.T) {
 		t.Fatalf("explicit result not recorded: %+v", steps[0])
 	}
 }
+
+func TestRichToolTimingBundledNativePair(t *testing.T) {
+	at := time.Now()
+	event := Event{Type: EventToolUse, SessionID: "s", ToolCallID: "a", ToolName: "shell",
+		ToolStatus: "completed", ToolObservedAt: at.Add(5 * time.Second),
+		ToolStartedAt: at.Add(time.Second), ToolFinishedAt: at.Add(2 * time.Second)}
+	steps := appendRichToolUse(nil, event, 100, nil)
+	if !steps[0].StartedAt.Equal(event.ToolStartedAt) || !steps[0].FinishedAt.Equal(event.ToolFinishedAt) || !steps[0].Done {
+		t.Fatalf("native times not retained: %+v", steps[0])
+	}
+	event.ToolFinishedAt = at
+	steps = appendRichToolUse(nil, event, 100, nil)
+	if !steps[0].StartedAt.IsZero() || !steps[0].FinishedAt.Equal(event.ToolObservedAt) {
+		t.Fatalf("invalid native pair not ignored: %+v", steps[0])
+	}
+}

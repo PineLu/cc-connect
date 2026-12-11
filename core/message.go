@@ -532,6 +532,8 @@ type Event struct {
 	ToolSuccess                *bool          // optional success flag for EventToolResult
 	ToolFinished               bool           // adapter confirms terminal tool result, even if outcome is unknown
 	ToolObservedAt             time.Time      // local receipt time for tool events
+	ToolStartedAt              time.Time      // optional native execution start
+	ToolFinishedAt             time.Time      // optional native execution end
 	SessionID                  string         // agent-managed session ID for conversation continuity
 	RequestID                  string         // unique request ID for EventPermissionRequest
 	Questions                  []UserQuestion // populated when ToolName == "AskUserQuestion"

@@ -8842,6 +8842,20 @@ func extractToolDetailFromJSON(text string, desc toolDescriptor, localizers ...c
 				return strings.Join(details, "\n")
 			}
 		}
+		if desc.Title == "Browser" && extractScalarText(params["url"]) == "" {
+			// Code-based browser tools often wrap navigation in a single code
+			// parameter. Show just a literal destination, never the script.
+			code, _ := params["code"].(string)
+			if match := browserNavigationURLRe.FindStringSubmatch(code); len(match) > 1 {
+				if u, err := url.Parse(match[1]); err == nil && u.Host != "" {
+					u.User, u.Fragment, u.RawFragment = nil, "", ""
+					return sanitizeURLText(u.String())
+				}
+			}
+			if code != "" {
+				return desc.Title
+			}
+		}
 		if desc.Title == "Search text" {
 			if pattern := extractScalarText(params["pattern"]); pattern != "" {
 				if target := extractScalarText(params["glob"]); target != "" {
@@ -8980,12 +8994,13 @@ func stripToolDisplayMarkdown(text string) string {
 }
 
 var (
-	firstURLRe        = regexp.MustCompile(`https?://[^\s'"` + "`" + `<>]+`)
-	firstCodeSpanRe   = regexp.MustCompile("`([^`]+)`")
-	firstQuotedTextRe = regexp.MustCompile(`"([^"]+)"|'([^']+)'`)
-	secretAssignRe    = regexp.MustCompile(`(?i)\b([A-Za-z_][A-Za-z0-9_]*(?:token|secret|password|api[_-]?key|authorization|cookie|credential|bearer|session[_-]?id|client[_-]?secret|access[_-]?key)[A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s"'` + "`" + `]+)`)
-	authHeaderRe      = regexp.MustCompile(`(?i)(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)([^\s'"` + "`" + `]+)`)
-	sensitiveNameRe   = regexp.MustCompile(`(?i)(token|secret|password|api[_-]?key|authorization|cookie|credential|bearer|session[_-]?id|client[_-]?secret|access[_-]?key)`)
+	browserNavigationURLRe = regexp.MustCompile(`(?i)\.goto\(\s*["'](https?://[^"'\s]+)["']`)
+	firstURLRe             = regexp.MustCompile(`https?://[^\s'"` + "`" + `<>]+`)
+	firstCodeSpanRe        = regexp.MustCompile("`([^`]+)`")
+	firstQuotedTextRe      = regexp.MustCompile(`"([^"]+)"|'([^']+)'`)
+	secretAssignRe         = regexp.MustCompile(`(?i)\b([A-Za-z_][A-Za-z0-9_]*(?:token|secret|password|api[_-]?key|authorization|cookie|credential|bearer|session[_-]?id|client[_-]?secret|access[_-]?key)[A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s"'` + "`" + `]+)`)
+	authHeaderRe           = regexp.MustCompile(`(?i)(Authorization\s*:\s*(?:Bearer|Basic|Token)\s+)([^\s'"` + "`" + `]+)`)
+	sensitiveNameRe        = regexp.MustCompile(`(?i)(token|secret|password|api[_-]?key|authorization|cookie|credential|bearer|session[_-]?id|client[_-]?secret|access[_-]?key)`)
 )
 
 func extractFirstURL(text string) string {

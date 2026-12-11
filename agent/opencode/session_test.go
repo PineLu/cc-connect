@@ -1024,3 +1024,67 @@ func TestOpencodeSessionSkipsPermissionPreparationForNewSession(t *testing.T) {
 		t.Fatal("new session not marked prepared")
 	}
 }
+
+func TestHandleToolUseCopiesScopedLifecycle(t *testing.T) {
+	s := &opencodeSession{events: make(chan core.Event, 12), ctx: context.Background()}
+	s.chatID.Store("resumed-session")
+	cases := []struct {
+		raw, status, id, session string
+	}{
+		{`{"sessionID":"parent","part":{"tool":"bash","callID":"first","sessionID":"child","state":{"status":"pending","input":{"command":"pwd"}}}}`, "pending", "first", "child"},
+		{`{"sessionID":"parent","part":{"tool":"bash","callID":"second","state":{"status":"running"}}}`, "in_progress", "second", "parent"},
+		{`{"sessionID":"parent","part":{"tool":"bash","callID":"second","state":{"status":"completed","output":"ok"}}}`, "completed", "second", "parent"},
+		{`{"part":{"tool":"bash","id":"part-1","state":{"status":"error"}}}`, "failed", "part-1", "resumed-session"},
+		{`{"part":{"tool":"bash","callID":"unknown","state":{"status":"unexpected"}}}`, "", "unknown", "resumed-session"},
+	}
+	for _, tt := range cases {
+		var raw map[string]any
+		if err := json.Unmarshal([]byte(tt.raw), &raw); err != nil {
+			t.Fatal(err)
+		}
+		s.handleToolUse(raw)
+		got := <-s.events
+		if got.Type != core.EventToolUse || got.ToolStatus != tt.status || got.ToolCallID != tt.id || got.SessionID != tt.session {
+			t.Fatalf("incorrect state translation: got %+v, want %q/%q/%q", got, tt.status, tt.id, tt.session)
+		}
+		if tt.status == "completed" {
+			result := <-s.events
+			if result.Type != core.EventToolResult || result.Content != "ok" || result.ToolStatus != got.ToolStatus || result.ToolCallID != got.ToolCallID || result.SessionID != got.SessionID {
+				t.Fatalf("uncorrelated result: %+v", result)
+			}
+		}
+	}
+	if len(s.events) != 0 {
+		t.Fatalf("unexpected extra events: %d", len(s.events))
+	}
+}
+
+func TestHandleToolUseBundledSnapshotWithoutID(t *testing.T) {
+	s := &opencodeSession{events: make(chan core.Event, 4), ctx: context.Background()}
+	raw := map[string]any{"part": map[string]any{"tool": "bash", "state": map[string]any{"status": "completed"}}}
+	s.handleToolUse(raw)
+	s.handleToolUse(raw)
+	first, firstResult, second, secondResult := <-s.events, <-s.events, <-s.events, <-s.events
+	if first.ToolStatus != "completed" || second.ToolStatus != "completed" {
+		t.Fatal("first observation is terminal, not a synthetic start")
+	}
+	if first.ToolCallID == "" || first.ToolCallID == second.ToolCallID || first.ToolCallID != firstResult.ToolCallID || second.ToolCallID != secondResult.ToolCallID {
+		t.Fatal("bundled snapshots must have distinct, correlated fallback IDs")
+	}
+}
+
+func TestHandleToolUseV2NativeTiming(t *testing.T) {
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(`{"type":"tool_use","part":{"partID":"part_1","id":"event_1","sessionID":"ses_1","tool":"shell","state":{"status":"completed","time":{"start":1700000000000,"end":1700000001200},"input":{"command":"pwd"}}}}`), &raw); err != nil {
+		t.Fatal(err)
+	}
+	s := &opencodeSession{events: make(chan core.Event, 4), ctx: context.Background()}
+	s.handleEvent(raw)
+	first := <-s.events
+	second := <-s.events
+	if first.ToolCallID != "part_1" || second.ToolCallID != first.ToolCallID || first.SessionID != "ses_1" ||
+		first.ToolStartedAt.UnixMilli() != 1700000000000 || first.ToolFinishedAt.UnixMilli() != 1700000001200 ||
+		second.ToolStatus != "completed" {
+		t.Fatalf("unexpected native timing: %+v / %+v", first, second)
+	}
+}

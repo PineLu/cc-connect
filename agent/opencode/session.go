@@ -44,8 +44,9 @@ type opencodeSession struct {
 	cancel            context.CancelFunc
 	wg                sync.WaitGroup
 	alive             atomic.Bool
-	expectingContinue atomic.Bool // true when compaction_continue received, waiting for next step
-	resultSent        atomic.Bool // true when EventResult has been sent for this turn
+	expectingContinue atomic.Bool   // true when compaction_continue received, waiting for next step
+	resultSent        atomic.Bool   // true when EventResult has been sent for this turn
+	anonymousToolSeq  atomic.Uint64 // fallback ID for a bundled call and result without native IDs
 
 	// usageMu guards lastUsage, the most recent step_finish token snapshot.
 	usageMu   sync.RWMutex
@@ -719,57 +720,79 @@ func (s *opencodeSession) handleToolUse(raw map[string]any) {
 	if part == nil {
 		return
 	}
-
 	toolName, _ := part["tool"].(string)
-
-	state, _ := part["state"].(map[string]any)
-	status := ""
-	if state != nil {
-		status, _ = state["status"].(string)
+	callID, _ := part["callID"].(string)
+	if callID == "" {
+		callID, _ = part["partID"].(string)
+	}
+	if callID == "" {
+		callID, _ = part["id"].(string)
+	}
+	sessionID, _ := part["sessionID"].(string)
+	if sessionID == "" {
+		sessionID, _ = raw["sessionID"].(string)
+	}
+	if sessionID == "" {
+		sessionID = s.CurrentSessionID()
 	}
 
-	// Extract tool input summary for display
-	input := extractToolInput(state)
+	state, _ := part["state"].(map[string]any)
+	nativeStatus, _ := state["status"].(string)
+	status := ""
+	switch nativeStatus {
+	case "pending":
+		status = "pending"
+	case "running":
+		status = "in_progress"
+	case "completed":
+		status = "completed"
+	case "error":
+		status = "failed"
+	}
+	// JSON mode can deliver the completed tool as its first event. Mark the
+	// row terminal immediately, rather than inventing an observed start time.
+	// Give legacy bundled events without either ID a unique pair-local ID.
+	if callID == "" && status == "completed" {
+		callID = fmt.Sprintf("opencode-bundle:%d", s.anonymousToolSeq.Add(1))
+	}
+	nativeTimes, _ := state["time"].(map[string]any)
+	start, startOK := nativeTimes["start"].(float64)
+	end, endOK := nativeTimes["end"].(float64)
+	event := core.Event{
+		Type: core.EventToolUse, ToolName: toolName, ToolInput: extractToolInput(state),
+		SessionID: sessionID, ToolCallID: callID, ToolStatus: status,
+	}
+	if startOK && endOK && start > 0 && end >= start && end <= float64(time.Now().Add(time.Minute).UnixMilli()) {
+		event.ToolStartedAt = time.UnixMilli(int64(start))
+		event.ToolFinishedAt = time.UnixMilli(int64(end))
+	}
+	select {
+	case s.events <- event:
+	case <-s.ctx.Done():
+		return
+	}
 
-	if status == "completed" {
-		// OpenCode bundles call + result in one event; emit both for UI.
-		useEvt := core.Event{Type: core.EventToolUse, ToolName: toolName, ToolInput: input}
-		select {
-		case s.events <- useEvt:
-		case <-s.ctx.Done():
-			return
-		}
-
+	switch status {
+	case "completed":
 		output, _ := state["output"].(string)
-		resultEvt := core.Event{Type: core.EventToolResult, ToolName: toolName, Content: truncate(output, 500)}
+		// Keep the result event for output preview/legacy consumers. The
+		// shared engine treats repeated scoped IDs as updates to one row.
+		event.Type = core.EventToolResult
+		event.ToolInput = ""
+		event.Content = truncate(output, 500)
 		select {
-		case s.events <- resultEvt:
+		case s.events <- event:
 		case <-s.ctx.Done():
-			return
 		}
-	} else {
-		evt := core.Event{Type: core.EventToolUse, ToolName: toolName, ToolInput: input}
-		select {
-		case s.events <- evt:
-		case <-s.ctx.Done():
-			return
-		}
-
-		// When a tool call is rejected (e.g. permission denied in default mode),
-		// opencode exits without generating any follow-up text. Surface the rejection
-		// reason so the engine has something meaningful to send rather than "(空响应)".
-		// This covers the common case where the user has not configured tool permissions
-		// and needs guidance to use mode="yolo" or update opencode settings.
-		if status == "error" && state != nil {
-			errMsg, _ := state["error"].(string)
-			if errMsg != "" {
-				slog.Info("opencodeSession: tool rejected, surfacing error as text", "tool", toolName, "error", errMsg)
-				errEvt := core.Event{Type: core.EventText, Content: errMsg}
-				select {
-				case s.events <- errEvt:
-				case <-s.ctx.Done():
-					return
-				}
+	case "failed":
+		// A permission rejection can end the CLI without answer text.
+		// Preserve the existing user-facing fallback.
+		errMsg, _ := state["error"].(string)
+		if errMsg != "" {
+			slog.Info("opencodeSession: tool rejected, surfacing error as text", "tool", toolName, "error", errMsg)
+			select {
+			case s.events <- core.Event{Type: core.EventText, Content: errMsg}:
+			case <-s.ctx.Done():
 			}
 		}
 	}
