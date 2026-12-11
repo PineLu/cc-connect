@@ -352,6 +352,7 @@ type Platform struct {
 	// returned by Reply API. It is only used for session routing, never for quote
 	// expansion.
 	threadIDAliases sync.Map // chatID:id -> threadID
+	threadAnchorDir string
 	// imageBatch coalesces consecutive image messages from the same session
 	// arriving within imageBatchWindow. Without this, sending N images in rapid
 	// succession from the Feishu mobile client (which posts each as a separate
@@ -899,7 +900,9 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	}
 
 	dataDir, _ := opts["cc_data_dir"].(string)
+	project, _ := opts["cc_project"].(string)
 	base := &Platform{
+		threadAnchorDir:            threadAnchorStateDir(dataDir, domain, name, project, appID),
 		avatar:                     botAvatarLifecycle{dataDir: dataDir},
 		knowledgeApproval:          approval,
 		platformName:               name,
@@ -1906,6 +1909,9 @@ func (p *Platform) deliverCoreMessage(msg *core.Message) {
 						rc.messageID,
 						ackResult.messageID,
 					)
+					if oldKey != newKey {
+						p.rememberThreadAnchor(chatID, ackResult.threadID, ackResult.messageID)
+					}
 					p.ackThrottle.Store(newKey, time.Now())
 					// Optionally echo the quoted parent once into a FRESHLY created
 					// thread so the topic is self-contained (the quoted original
@@ -6147,6 +6153,11 @@ func (p *Platform) resolveThreadID(msg *larkim.EventMessage, chatID string) stri
 		return ""
 	}
 	if threadID := stringValue(msg.ThreadId); threadID != "" {
+		if root := stringValue(msg.RootId); isThreadReplyMessageID(root) {
+			p.rememberThreadAnchor(chatID, threadID, root)
+		} else if _, err := p.readThreadAnchor(chatID, threadID); err != nil {
+			p.rememberThreadAnchor(chatID, threadID, stringValue(msg.MessageId))
+		}
 		p.rememberThreadAliases(chatID, threadID,
 			stringValue(msg.MessageId),
 			stringValue(msg.RootId),
@@ -6375,7 +6386,7 @@ func (p *Platform) shouldReplyInThread(rc replyContext) bool {
 
 // shouldUseThreadOrReplyAPI is true when we should call Im.Message.Reply (optionally with ReplyInThread).
 func (p *Platform) shouldUseThreadOrReplyAPI(rc replyContext) bool {
-	if rc.messageID == "" {
+	if rc.messageID == "" || strings.HasPrefix(rc.messageID, "omt_") {
 		return false
 	}
 	return !p.noReplyToTrigger
@@ -6443,6 +6454,9 @@ func replyIdempotencyKey(ctx context.Context) string {
 // replyMessage sends a reply and returns the created message_id plus real
 // thread_id if a new thread was created.
 func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, content string) (replyResult, error) {
+	if strings.HasPrefix(rc.messageID, "omt_") {
+		return replyResult{}, fmt.Errorf("%s: cannot use a thread ID as a reply message ID", p.tag())
+	}
 	req := larkim.NewReplyMessageReqBuilder().
 		MessageId(rc.messageID).
 		Body(p.buildReplyMessageReqBody(rc, msgType, content, replyIdempotencyKey(ctx))).
@@ -6939,10 +6953,27 @@ func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
 		rc.receiveIDType = "union_id"
 	}
 	if len(parts) == 3 {
-		if rootID, ok := parseThreadRootID(parts[2]); ok {
-			rc.messageID = rootID
-			rc.threadID = rootID
+		if parts[2] == "thread:" || parts[2] == "root:" {
+			return nil, fmt.Errorf("%s: empty thread reply target", p.tag())
+		}
+		if targetID, ok := parseThreadRootID(parts[2]); ok {
+			rc.threadID = targetID
 			rc.replyInThread = true
+			switch {
+			case strings.HasPrefix(targetID, "omt_"):
+				if p.noReplyToTrigger {
+					return nil, fmt.Errorf("%s: cannot deliver to the original thread when reply_to_trigger is disabled", p.tag())
+				}
+				anchor, err := p.readThreadAnchor(rc.chatID, targetID)
+				if err != nil {
+					return nil, fmt.Errorf("%s: cannot deliver to original thread %s: %w", p.tag(), targetID, err)
+				}
+				rc.messageID = anchor
+			case isThreadReplyMessageID(targetID):
+				rc.messageID = targetID
+			default:
+				return nil, fmt.Errorf("%s: invalid thread reply target %q", p.tag(), targetID)
+			}
 		}
 	}
 	return rc, nil

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Feishu/Lark thread delivery (fork, 2026-12-09)**: persist a real reply message ID for each observed topic so scheduled delivery can reach the original topic after restart without changing its agent session key. Missing anchors fail explicitly instead of redirecting the message to the main group.
 - **Feishu/Lark**: Add opt-in `fold_reply_process` for completed rich cards. Put verified pre-tool progress notes in a collapsed panel after reasoning and tools but before the final answer, with a segment count and spacing between segments. Preserve streamed text and history, and restore the full body when the split is uncertain or exceeds card capacity. Supports per-project overrides and explicit reload.
 
 - **Feishu rich-card capacity (fork, 2026-12-05)**: two-column compact tool rows with dot-separated timing/outcome; enforce both serialized byte and conservative recursive element budgets for all rich activity layouts, prioritize the answer, preserve counts/footer, split oversized answers, and retry explicit capacity rejections with reduced activity before text fallback.

@@ -1076,6 +1076,7 @@ func TestFeishu_HybridGroupStartCreatesThreadSessionBeforeDispatch(t *testing.T)
 
 	p := &Platform{
 		platformName:       "feishu",
+		threadAnchorDir:    t.TempDir(),
 		domain:             srv.URL,
 		appID:              appID,
 		appSecret:          appSecret,
@@ -1140,6 +1141,12 @@ func TestFeishu_HybridGroupStartCreatesThreadSessionBeforeDispatch(t *testing.T)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for hybrid group message")
+	}
+
+	restarted := &Platform{platformName: "feishu", threadAnchorDir: p.threadAnchorDir}
+	ctx, err := restarted.ReconstructReplyCtx("feishu:oc_alerts:thread:omt_real_thread")
+	if err != nil || ctx.(replyContext).messageID != "om_ack" {
+		t.Fatalf("ack must seed the cold reply anchor: %v, %v", ctx, err)
 	}
 
 	if len(replyBodies) != 1 {

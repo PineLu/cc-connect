@@ -130,6 +130,7 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 > `group_reply_all_chats` 可使用逗号分隔字符串（如 `"oc_group_a,oc_group_b"`）或字符串数组。非空列表仅让指定群绕过 @ 过滤，并优先于全局 `group_reply_all` 和 `require_mention`；其他群保留原有提及、@all 和已参与话题的附件规则。未配置或为空时沿用原有默认行为。此设置不放宽 `allow_from`、`allow_chat` 或 `group_only`，私聊行为不变。
 > 如果开启 `thread_isolation = true`，群聊里每个根消息 / reply thread 会对应一个独立 agent session；私聊行为保持原样。
 > 如果设置 `session_key_strategy = "hybrid"`，群聊消息会优先使用飞书 thread/root 作为 session 边界；没有现成 thread 的群消息会以触发消息作为 thread 起点，ack 和后续回复都会 `reply_in_thread=true`，私聊仍按用户隔离。
+> 定时任务投递、旧话题登记和迁移方法见[定时任务投递到原话题](#定时任务投递到原话题)。
 > `group_chat_history_share = true` 时，cc-connect 只在内存中保留当前进程观察到的、允许访问的群聊 text/post 消息，并在下一次明确 @ 机器人且真正进入 agent turn 时注入；未 @ 的消息不会触发回复。`/status` 等由 cc-connect 处理的命令不会消费这段待处理上下文，`/new` 会清空对应主频道或话题的上下文。
 > `ack_show_session_key = false` 时，ack（如「收到，正在处理中...」）不再附带 `[session: ..]` 会话标识，群里只看到纯提示；默认 `true` 显示，便于排查会话归属。该开关只影响展示，不影响会话隔离逻辑。
 > `solo_chat_reply_all = true` 时，群成员恰好是一个人和这个机器人的群里，没有 @ 任何人的消息也会交给 agent；@ 了别人却没 @ 机器人的消息仍不触发。详见 [飞书单人群免 @](feishu-solo-chat.md)（[English](feishu-solo-chat.en.md) · [Русский](feishu-solo-chat.ru.md)）。
@@ -138,6 +139,21 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 > `compact` / `card` 模式下，同一张进度卡片的更新最多每 1.5 秒一次；密集的工具事件只会刷新出一个较新的中间状态，短回合可能看不到全部步骤，最终回复不受该节流影响。
 > 已创建的进度卡更新失败时，会保留原卡片并暂存最新进度；短暂退避后，在后续进度事件到来时重试更新同一张卡片，不会退化为逐条工具消息。结束时会忽略进度退避，尝试写入最终状态。飞书卡片 PATCH 返回 `2200` 内部错误时，会先进行最多 3 次退避重试；持续故障仍可能导致卡片暂时停留在旧状态，最终回复会独立发送。进度卡创建失败时，工具与思考进度不再退回逐条消息，聊天里只保留最终回复。
 > `domain` 只影响运行时 API / WebSocket 请求地址；CLI `setup/new/bind` 的引导域名仍然使用内置默认值。
+
+### 定时任务投递到原话题
+
+**会话与投递是两件事。** `feishu:<chatID>:thread:<omt_...>` 指定原话题。创建任务时用 `--session-mode reuse` 复用该话题当前的 Agent 会话；`new-per-run` 每次新开 Agent 会话，但投递目标仍然是原话题。绑定群级 key（`feishu:<chatID>`）仍发到群主频道。
+
+- cc-connect 收到带话题 ID 的入站消息，或发出确认消息创建话题后，会保存话题内的有效消息 ID（`om_...`）。它会随数据目录保存，重启不丢。飞书 Reply API 用的是消息 ID，不是 `omt_...`。
+- 旧话题遇到 `no saved message ID`，在**原话题**里 @ 一次**负责该任务的机器人**，再手动验证。找不到锚点或关闭 `reply_to_trigger` 时，绑定真实话题 ID 的任务会明确报错，不转发到群主频道。
+- 迁移已有任务时就地改目标，不需要重建任务、改频率或重启：
+
+  ```bash
+  cc-connect cron edit <任务ID> session_key 'feishu:<chatID>:thread:<omt_...>'
+  cc-connect cron info <任务ID>
+  ```
+
+验收看实际飞书话题中的卡片，不只看 `job completed`。用带唯一标识的临时任务验证重启后仍能投递；若使用复用模式，同时检查结果是否进入原 Agent 会话。再测试无锚点任务不发到群，最后清理临时任务。
 
 ### 知识库回合后确认卡（可选）
 
